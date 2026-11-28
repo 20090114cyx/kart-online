@@ -22,6 +22,18 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/** 固定种子的 PRNG，保证碎石/纹理每次加载完全一致（mulberry32）。 */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return function random(): number {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 /**
  * 赛道：主环 + 任意条内场支路。
  *
@@ -1648,10 +1660,97 @@ export class Track {
   }
 
   /** 峡谷岩壁：沿主路两侧立起来的层状石墙，视觉上把这一段夹成峡谷。 */
+  /**
+   * 峡谷岩壁贴图：宽窄不一的砂岩层 + 竖向风化条纹 + 颗粒。
+   * 关键点是「淡」——层理只是隐约的色带，太强就会像木纹或胶合板。
+   */
+  private createCanyonRockTexture(): THREE.CanvasTexture {
+    const w = 256;
+    const h = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      // 底色接近白：真正的地层颜色由顶点色乘出来，贴图只负责细节。
+      // 这里如果压得太暗，岩壁整体会比沙地黑一档（乘算会叠两次）。
+      ctx.fillStyle = '#f4eee2';
+      ctx.fillRect(0, 0, w, h);
+
+      // 1) 沉积层：一层砂岩大约 0.3~1.2 m，明暗都很淡
+      let y = 0;
+      while (y < h) {
+        const bandH = 12 + Math.random() * 40;
+        const dark = Math.random() < 0.5;
+        const v = dark ? 0 : 255;
+        ctx.fillStyle = `rgba(${v}, ${v}, ${v}, ${(0.035 + Math.random() * 0.07).toFixed(3)})`;
+        ctx.fillRect(0, y, w, bandH);
+        // 层理面本身是一条细硬线，比整层色带更能读出「一层一层」
+        ctx.fillStyle = dark ? 'rgba(60,45,30,0.16)' : 'rgba(255,252,240,0.18)';
+        ctx.fillRect(0, y, w, 1.6);
+        y += bandH + Math.random() * 7;
+      }
+
+      // 2) 竖向风化条纹：雨水冲刷的痕迹，用来打断纯横向的「木纹」感
+      for (let i = 0; i < 54; i++) {
+        const x = Math.random() * w;
+        const y0 = Math.random() * h;
+        const len = 50 + Math.random() * 300;
+        const dark = Math.random() < 0.6;
+        const v = dark ? 45 : 255;
+        const alpha = (0.025 + Math.random() * 0.055).toFixed(3);
+        const sw = 1 + Math.random() * 3.5;
+        ctx.fillStyle = `rgba(${v}, ${v}, ${v}, ${alpha})`;
+        // 上下各画一次，保证 wrap 后条纹跨过边界也连续
+        for (const yy of [y0, y0 - h]) ctx.fillRect(x, yy, sw, len);
+      }
+
+      // 3) 颗粒
+      for (let i = 0; i < 1400; i++) {
+        const v = Math.random() < 0.5 ? 255 : 0;
+        ctx.fillStyle = `rgba(${v}, ${v}, ${v}, ${(0.03 + Math.random() * 0.08).toFixed(3)})`;
+        const s = 1 + Math.random() * 2.5;
+        ctx.fillRect(Math.random() * w, Math.random() * h, s, s);
+      }
+
+      // 4) 细裂纹：竖向为主，像砂岩的干裂纹
+      for (let i = 0; i < 12; i++) {
+        let cx = Math.random() * w;
+        let cy = Math.random() * h;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        for (let s = 0; s < 4; s++) {
+          cx += (Math.random() - 0.5) * 12;
+          cy += 14 + Math.random() * 30;
+          ctx.lineTo(cx, cy);
+        }
+        ctx.strokeStyle = `rgba(52, 38, 24, ${(0.05 + Math.random() * 0.08).toFixed(3)})`;
+        ctx.lineWidth = 0.8 + Math.random() * 0.8;
+        ctx.stroke();
+      }
+    }
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    texture.anisotropy = 4;
+    texture.needsUpdate = true;
+    this.textures.push(texture);
+    return texture;
+  }
+
   private buildCanyonWalls(): void {
     if (!this.def.canyonZones || this.def.canyonZones.length === 0) return;
 
     const rock = new THREE.Color(this.theme.rockColor);
+    const strata = this.createCanyonRockTexture();
+
+    // 墙脚碎石的矩阵先收集，最后一次性建 InstancedMesh
+    const screeMatrices: THREE.Matrix4[] = [];
+    const screeColors: THREE.Color[] = [];
+    const screeRandom = mulberry32(0x9e3779b9);
+    const screeColor = new THREE.Color();
 
     for (let z = 0; z < this.def.canyonZones.length; z++) {
       const zone = this.def.canyonZones[z]!;
@@ -1664,14 +1763,38 @@ export class Track {
         const count = i1 - i0 + 1;
         if (count < 2) continue;
 
-        // 5 层：底部暗、往上逐层变亮，再压一条深色层 —— 砂岩的横向层理。
-        const rows = 5;
-        const rowY = [0, 0.22, 0.48, 0.74, 1];
-        const rowOff = [0, 0.25, 0.5, 0.8, 1.2];
-        const rowShade = [0.42, 0.68, 0.98, 0.82, 1.14];
+        // 岩壁剖面：从墙脚一路升到顶棱，再向后铺出「台地 + 背坡」落地。
+        // 只有内立面会是一张竖纸；加上台地和背坡，从路上看才像一整块岩体。
+        // off = 相对路肩再向外的距离（m），y = 相对岩壁高度，s = 明度系数。
+        const profile: Array<{ off: number; y: number; s: number }> = [
+          { off: -0.5, y: -0.05, s: 0.5 },
+          { off: 0, y: 0.06, s: 0.6 },
+          { off: 0.22, y: 0.17, s: 0.68 },
+          { off: 0.5, y: 0.3, s: 0.78 },
+          { off: 0.8, y: 0.44, s: 0.88 },
+          { off: 1.1, y: 0.58, s: 0.96 },
+          { off: 1.38, y: 0.72, s: 1.03 },
+          { off: 1.62, y: 0.86, s: 1.09 },
+          { off: 1.85, y: 0.97, s: 1.13 },
+          { off: 3.0, y: 1.0, s: 1.17 },
+          { off: 5.8, y: 0.93, s: 1.05 },
+          { off: 9.0, y: 0.7, s: 0.9 },
+          { off: 12.4, y: 0.0, s: 0.62 },
+        ];
+        const rows = profile.length;
+        // 顶棱之前的点属于内立面，之后的是台地和背坡
+        const crestRow = 9;
+        // 剖面弧长（用标称高度算），让贴图在顶面和背坡上不会被拉长
+        const arc: number[] = [0];
+        for (let r = 1; r < rows; r++) {
+          const dx = profile[r]!.off - profile[r - 1]!.off;
+          const dy = (profile[r]!.y - profile[r - 1]!.y) * 11;
+          arc.push(arc[r - 1]! + Math.hypot(dx, dy));
+        }
 
         const positions = new Float32Array(count * rows * 3);
         const colors = new Float32Array(count * rows * 3);
+        const uvs = new Float32Array(count * rows * 2);
         const indices: number[] = [];
         // 支路穿过的位置必须留缺口：岩壁只沿主路生成，不知道支路的存在，
         // 会把峡谷险道的岔路口堵死（车却能从岩壁里穿过去）。
@@ -1695,18 +1818,34 @@ export class Track {
             Math.sin(k * 0.11 + z * 1.7) * 0.1 + Math.sin(k * 0.37 + 2.1) * 0.035;
           const top = height * (0.9 + wave);
           const bulge = Math.sin(k * 0.07 + z * 2.3) * 0.7;
+          // 同一层里也做一点明度抖动，避免整行一条死板的色带
+          const segJitter = 0.96 + Math.sin(k * 0.53 + z) * 0.04;
+          // 台地边缘参差不齐：越靠后的剖面点抖得越厉害
+          const backJitter = 0.78 + 0.44 * (0.5 + 0.5 * Math.sin(k * 0.19 + z * 3.1));
 
           for (let r = 0; r < rows; r++) {
+            const pr = profile[r]!;
             const base = (k * rows + r) * 3;
-            const off = hw + rowOff[r]! + bulge * (1 - rowOff[r]! * 0.45);
+            const depthScale = r >= crestRow ? backJitter : 1;
+            // 内立面上做一点小台阶：砂岩被风化后一层凸一层凹，不要一条光滑斜面
+            const ledge =
+              r > 0 && r < crestRow
+                ? Math.sin(k * 0.31 + r * 2.7) * 0.16 + Math.sin(k * 0.13 + r * 5.1) * 0.1
+                : 0;
+            const off =
+              hw + pr.off * depthScale + ledge + bulge * (1 - Math.min(1, pr.y) * 0.45);
             positions[base] = p.x + nx * off;
-            positions[base + 1] = p.y - 0.35 + top * rowY[r]!;
+            positions[base + 1] = p.y - 0.35 + top * pr.y;
             positions[base + 2] = p.z + nz * off;
 
-            const shade = rowShade[r]!;
-            colors[base] = rock.r * shade;
-            colors[base + 1] = rock.g * shade;
-            colors[base + 2] = rock.b * shade;
+            const shade = pr.s * segJitter;
+            colors[base] = Math.min(1, rock.r * shade);
+            colors[base + 1] = Math.min(1, rock.g * shade);
+            colors[base + 2] = Math.min(1, rock.b * shade);
+
+            const uvBase = (k * rows + r) * 2;
+            uvs[uvBase] = k * (this.main.spacing / 9);
+            uvs[uvBase + 1] = arc[r]! / 9;
           }
         }
 
@@ -1740,10 +1879,12 @@ export class Track {
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
         geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
         geometry.setIndex(indices);
         geometry.computeVertexNormals();
 
         const material = new THREE.MeshStandardMaterial({
+          map: strata,
           vertexColors: true,
           roughness: 1,
           metalness: 0,
@@ -1758,7 +1899,62 @@ export class Track {
         this.geometries.push(geometry);
         this.materials.push(material);
         this.group.add(mesh);
+
+        // ---- 墙脚碎石：每 3~5 米一块，半埋进地面，把岩壁和沙地接起来 ----
+        const step = Math.max(1, Math.round(3.6 / Math.max(0.5, this.main.spacing)));
+        for (let k = 0; k < count; k += step) {
+          if (blocked[k]) continue;
+          const i = (i0 + k) % n;
+          const p = this.main.points[i]!;
+          const tan = this.main.tangents[i]!;
+          const hw = this.main.halfWidthAt(i) + 2.2;
+          const nx = -tan.z * side;
+          const nz = tan.x * side;
+          const size = 0.4 + screeRandom() * 0.75;
+          const off = hw + 0.6 + screeRandom() * 1.4;
+          const x = p.x + nx * off;
+          const zz = p.z + nz * off;
+          if (this.nearBranchArea(x, zz, 3.2)) continue;
+
+          const m = new THREE.Matrix4();
+          const q = new THREE.Quaternion().setFromAxisAngle(
+            new THREE.Vector3(0, 1, 0),
+            screeRandom() * Math.PI * 2,
+          );
+          m.compose(
+            new THREE.Vector3(x, p.y - 0.35 + size * 0.26, zz),
+            q,
+            new THREE.Vector3(size, size * (0.5 + screeRandom() * 0.3), size * (0.8 + screeRandom() * 0.4)),
+          );
+          screeMatrices.push(m);
+          screeColor.copy(rock).multiplyScalar(0.82 + screeRandom() * 0.16);
+          screeColors.push(screeColor.clone());
+        }
       }
+    }
+
+    // 碎石合并成一个 InstancedMesh
+    if (screeMatrices.length > 0) {
+      const geo = new THREE.DodecahedronGeometry(1, 0);
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 1,
+        metalness: 0,
+        flatShading: true,
+      });
+      const scree = new THREE.InstancedMesh(geo, mat, screeMatrices.length);
+      scree.name = 'CanyonScree';
+      scree.castShadow = true;
+      scree.receiveShadow = true;
+      for (let i = 0; i < screeMatrices.length; i++) {
+        scree.setMatrixAt(i, screeMatrices[i]!);
+        scree.setColorAt(i, screeColors[i]!);
+      }
+      scree.instanceMatrix.needsUpdate = true;
+      if (scree.instanceColor) scree.instanceColor.needsUpdate = true;
+      this.geometries.push(geo);
+      this.materials.push(mat);
+      this.group.add(scree);
     }
   }
 

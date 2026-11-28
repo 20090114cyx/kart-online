@@ -185,6 +185,38 @@ export function createKartVisual(palette: Partial<KartPalette> = {}): KartVisual
     wheels.push({ pivot, mesh, front });
   }
 
+  // ---------------- 接触阴影 ----------------
+  // 只有方向光的硬阴影时，强光下车身周围几乎没有暗部，车看起来像浮在路面上。
+  // 这里补一张径向渐变的假阴影贴片：跟着车走、随速度轻微拉长，落地感立刻出来。
+  const shadowCanvas = document.createElement('canvas');
+  shadowCanvas.width = 128;
+  shadowCanvas.height = 128;
+  const shadowCtx = shadowCanvas.getContext('2d');
+  if (shadowCtx) {
+    const grad = shadowCtx.createRadialGradient(64, 64, 6, 64, 64, 62);
+    grad.addColorStop(0, 'rgba(0, 0, 0, 0.66)');
+    grad.addColorStop(0.5, 'rgba(0, 0, 0, 0.36)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    shadowCtx.fillStyle = grad;
+    shadowCtx.fillRect(0, 0, 128, 128);
+  }
+  const shadowTex = new THREE.CanvasTexture(shadowCanvas);
+  shadowTex.colorSpace = THREE.SRGBColorSpace;
+
+  const shadowMat = new THREE.MeshBasicMaterial({
+    map: shadowTex,
+    transparent: true,
+    opacity: 0.8,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const shadowGeo = new THREE.PlaneGeometry(2.7, 3.7);
+  shadowGeo.rotateX(-Math.PI / 2);
+  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadow.position.y = 0.035;
+  contactShadow.renderOrder = 1;
+  root.add(contactShadow);
+
   let roll = 0;
   let lean = 0;
   let clock = 0;
@@ -199,6 +231,11 @@ export function createKartVisual(palette: Partial<KartPalette> = {}): KartVisual
         w.mesh.rotation.x = roll;
         if (w.front) w.pivot.rotation.y = steerAngle;
       }
+
+      // 速度越快阴影越长、越淡，模拟运动模糊下的接触阴影
+      const sp = Math.min(Math.abs(speed), 45) / 45;
+      contactShadow.scale.set(1 - sp * 0.06, 1, 1 + sp * 0.32);
+      shadowMat.opacity = 0.8 - sp * 0.16;
 
       const targetLean = drifting ? -steer * 0.07 : -steer * 0.02;
       lean += (targetLean - lean) * (1 - Math.exp(-10 * dt));
@@ -230,6 +267,9 @@ export function createKartVisual(palette: Partial<KartPalette> = {}): KartVisual
       wheelGeo.dispose();
       rimGeo.dispose();
       flameGeo.dispose();
+      shadowGeo.dispose();
+      shadowMat.dispose();
+      shadowTex.dispose();
       bodyMat.dispose();
       accentMat.dispose();
       darkMat.dispose();

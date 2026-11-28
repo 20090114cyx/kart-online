@@ -176,6 +176,54 @@ function hazardTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+/** 路面反光贴图：中心暖白、边缘全透明的径向渐变 */
+function glowTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Unable to create glow texture');
+
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, 'rgba(255, 240, 210, 0.55)');
+  g.addColorStop(0.45, 'rgba(255, 232, 190, 0.26)');
+  g.addColorStop(1, 'rgba(255, 226, 180, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * 光柱贴图：竖向渐变，上端（贴灯）亮、下端（接近路面）完全透明。
+ * 没有这层渐变，圆柱就是个边缘硬邦邦的白锥子，像挂了几条白布。
+ */
+function shaftTexture(): THREE.CanvasTexture {
+  const w = 8;
+  const h = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Unable to create shaft texture');
+
+  const g = ctx.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+  g.addColorStop(0.45, 'rgba(255, 255, 255, 0.45)');
+  g.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export function createTunnel(path: TrackPath, tStart: number, tEnd: number): TunnelVisual {
   const group = new THREE.Group();
   group.name = 'Tunnel';
@@ -548,6 +596,8 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
   const matrix = new THREE.Matrix4();
   const quat = new THREE.Quaternion();
   const up = new THREE.Vector3(0, 1, 0);
+  // 记录每盏顶灯的位置，下面光柱 / 地面反光直接复用，避免和灯错位
+  const ceilingLamps: Array<{ x: number; y: number; z: number; groundY: number; heading: number }> = [];
   let bar = 0;
   for (let b = 0; b < barCount; b++) {
     const r = Math.round((b + 0.5) * ((rings - 1) / barCount));
@@ -560,12 +610,12 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
     quat.setFromAxisAngle(up, heading);
     for (const side of [-1, 1] as const) {
       const off = 5.2 * side;
-      matrix.compose(
-        new THREE.Vector3(p.x + rx * off, p.y + INNER_HEIGHT - 0.35, p.z + rz * off),
-        quat,
-        new THREE.Vector3(1, 1, 1),
-      );
+      const lx = p.x + rx * off;
+      const ly = p.y + INNER_HEIGHT - 0.35;
+      const lz = p.z + rz * off;
+      matrix.compose(new THREE.Vector3(lx, ly, lz), quat, new THREE.Vector3(1, 1, 1));
       bars.setMatrixAt(bar++, matrix);
+      ceilingLamps.push({ x: lx, y: ly, z: lz, groundY: p.y, heading });
     }
   }
   bars.count = bar;
@@ -583,6 +633,99 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
     group.add(light);
     pointLights.push(light);
   }
+
+  // ---------------- 体积光柱 + 地面反光 ----------------
+  // 都是静态物体，只在创建时摆一次，不参与每帧更新
+  const shaftHeight = INNER_HEIGHT * 0.92;
+  const shaftGeo = new THREE.CylinderGeometry(0.35, 1.9, shaftHeight, 10, 1, true);
+  innerGeos.push(shaftGeo);
+  const shaftTex = shaftTexture();
+  textures.push(shaftTex);
+  const shaftMat = new THREE.MeshBasicMaterial({
+    map: shaftTex,
+    color: 0xfff2d8,
+    transparent: true,
+    opacity: 0.22,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  materials.push(shaftMat);
+
+  const shafts = new THREE.InstancedMesh(shaftGeo, shaftMat, ceilingLamps.length);
+  shafts.name = 'TunnelLightShafts';
+  shafts.renderOrder = 2;
+  shafts.frustumCulled = false;
+  for (let k = 0; k < ceilingLamps.length; k++) {
+    const lamp = ceilingLamps[k]!;
+    // 上端贴洞顶（顶灯下方一点），下端接近路面
+    const topY = lamp.y + 0.08;
+    matrix.makeTranslation(lamp.x, topY - shaftHeight * 0.5, lamp.z);
+    shafts.setMatrixAt(k, matrix);
+  }
+  shafts.instanceMatrix.needsUpdate = true;
+  group.add(shafts);
+
+  // 潮湿路面的椭圆反光贴片：加法混合，看起来像灯光的倒影
+  const glowTex = glowTexture();
+  textures.push(glowTex);
+  const glowMat = new THREE.MeshBasicMaterial({
+    map: glowTex,
+    transparent: true,
+    opacity: 0.24,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  materials.push(glowMat);
+
+  const glowGeo = new THREE.PlaneGeometry(5, 7.5);
+  glowGeo.rotateX(-Math.PI / 2);
+  innerGeos.push(glowGeo);
+
+  const glows = new THREE.InstancedMesh(glowGeo, glowMat, ceilingLamps.length);
+  glows.name = 'TunnelLightPools';
+  glows.renderOrder = 1;
+  glows.frustumCulled = false;
+  for (let k = 0; k < ceilingLamps.length; k++) {
+    const lamp = ceilingLamps[k]!;
+    quat.setFromAxisAngle(up, lamp.heading);
+    matrix.compose(
+      new THREE.Vector3(lamp.x, lamp.groundY + 0.06, lamp.z),
+      quat,
+      new THREE.Vector3(1, 1, 1),
+    );
+    glows.setMatrixAt(k, matrix);
+  }
+  glows.instanceMatrix.needsUpdate = true;
+  group.add(glows);
+
+  // 顶部灯带之间补一串小灯泡，打破均匀的灯条感
+  const bulbGeo = new THREE.BoxGeometry(0.3, 0.12, 0.3);
+  innerGeos.push(bulbGeo);
+  const bulbMat = new THREE.MeshBasicMaterial({ color: 0xfff6de, toneMapped: false });
+  materials.push(bulbMat);
+  const bulbCount = 10;
+  const bulbs = new THREE.InstancedMesh(bulbGeo, bulbMat, bulbCount);
+  bulbs.name = 'TunnelCeilingBulbs';
+  bulbs.frustumCulled = false;
+  for (let b = 0; b < bulbCount; b++) {
+    const r = Math.round(((b + 0.5) / bulbCount) * (rings - 1));
+    const i = Math.min(i1, i0 + r);
+    const p = path.points[i]!;
+    const tan = path.tangents[i]!;
+    quat.setFromAxisAngle(up, Math.atan2(tan.x, tan.z));
+    matrix.compose(
+      new THREE.Vector3(p.x, p.y + INNER_HEIGHT - 0.2, p.z),
+      quat,
+      new THREE.Vector3(1, 1, 1),
+    );
+    bulbs.setMatrixAt(b, matrix);
+  }
+  bulbs.instanceMatrix.needsUpdate = true;
+  group.add(bulbs);
 
   // ---------------- 外部山体 ----------------
   // 注意：这些石头必须完全在洞壁外侧。之前把 18 m 的巨石放在洞顶，
@@ -767,6 +910,9 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
 
   const dispose = (): void => {
     bars.dispose();
+    shafts.dispose();
+    glows.dispose();
+    bulbs.dispose();
     for (const g of innerGeos) g.dispose();
     for (const m of materials) m.dispose();
     for (const t of textures) t.dispose();

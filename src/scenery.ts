@@ -275,11 +275,13 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       cloudAmount: { value: theme.scenery === 'desert' ? 0.42 : 1.0 },
     },
     vertexShader: /* glsl */ `
-      varying vec3 vWorldPosition;
+      // 天球跟着相机走（见 onBeforeRender），所以方向要减掉相机位置，
+      // 否则云和太阳会随着相机平移而漂移。
+      varying vec3 vDir;
 
       void main() {
         vec4 worldPosition = modelMatrix * vec4(position, 1.0);
-        vWorldPosition = worldPosition.xyz;
+        vDir = worldPosition.xyz - cameraPosition;
         gl_Position = projectionMatrix * viewMatrix * worldPosition;
       }
     `,
@@ -290,7 +292,7 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       uniform vec3 sunDirection;
       uniform float uTime;
       uniform float cloudAmount;
-      varying vec3 vWorldPosition;
+      varying vec3 vDir;
 
       // 便宜的 value noise + fbm，用来画云。纯程序化，不需要贴图。
       float hash21(vec2 p) {
@@ -320,7 +322,7 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       }
 
       void main() {
-        vec3 dir = normalize(vWorldPosition);
+        vec3 dir = normalize(vDir);
         float h = dir.y;
         float t = pow(clamp(h * 0.5 + 0.5, 0.0, 1.0), 0.8);
         vec3 col = mix(horizonColor, zenithColor, t);
@@ -332,17 +334,25 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
         col += sunColor * (disc * 0.85 + glow);
 
         // 云：把方向投到一层水平面上做 fbm，越靠近地平线越稀
-        float above = smoothstep(0.02, 0.34, h);
+        float above = smoothstep(0.20, 0.55, h);
         if (above > 0.001) {
-          // 用 dir.xz / (h + 常量) 而不是 /h：纯平面投影在天顶会炸成放射状条纹
-          vec2 p = dir.xz / (h + 0.42) * 0.85;
-          p += vec2(uTime * 0.006, uTime * 0.0025);
-          float n = fbm(p * 1.15);
+          // 用 dir.xz / (h + 常量) 而不是 /h：纯平面投影在天顶会炸成放射状条纹。
+          // 分母给 h 一个下限，否则贴着地平线时投影坐标会冲到极大，
+          // 云的噪声细到亚像素，屏幕边缘会出现一块块尖锐的白色碎片。
+          vec2 p = dir.xz / (max(h, 0.26) + 0.42) * 2.6;
+          // 噪声域转 37°：value noise 是轴对齐的格子，不转的话天空里会看到
+          // 一整格一格的菱形色块（格子边投影到天球上就是直线）
+          p = mat2(0.8, 0.6, -0.6, 0.8) * p;
+          p += vec2(uTime * 0.012, uTime * 0.005);
+          // 两个尺度、两个角度的 fbm 叠在一起：只用一层低频噪声时，
+          // 超过阈值的只有孤零零的一格，天上就出现一块块菱形色斑
+          vec2 q = mat2(0.5, -0.866, 0.866, 0.5) * p;
+          float n = fbm(p * 1.5) * 0.7 + fbm(q * 3.9 + 4.1) * 0.3;
           // cloudAmount 越小，阈值越高 → 云越少（沙漠几乎晴空）
           float lo = mix(0.72, 0.56, cloudAmount);
           float hi = mix(0.92, 0.82, cloudAmount);
           float cover = smoothstep(lo, hi, n);
-          float lit = fbm(p * 2.2 + 5.7);
+          float lit = fbm(q * 2.6 + 5.7);
           vec3 cloudCol = mix(vec3(0.82, 0.86, 0.93), vec3(1.0, 0.99, 0.97), smoothstep(0.35, 0.85, lit));
           // 太阳附近的云被照亮一点
           cloudCol += sunColor * pow(sd, 8.0) * 0.25;
@@ -359,6 +369,12 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
   const sky = new THREE.Mesh(skyGeometry, skyMaterial);
   sky.name = 'sky';
   sky.frustumCulled = false;
+  // 天球永远以相机为球心：否则相机离世界原点越远，天球背面就越接近相机远平面，
+  // 被裁掉之后天空里会出现一块边缘是多边形直边的纯黑洞（沙漠赛道跑远就会遇到）。
+  sky.onBeforeRender = (_renderer, _scene, camera): void => {
+    sky.position.copy(camera.position);
+    sky.updateMatrixWorld();
+  };
   disposables.push(skyGeometry, skyMaterial);
 
   scene.add(sky);
