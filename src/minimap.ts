@@ -29,6 +29,44 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+/** 把 #rgb / #rrggbb 转成带 alpha 的 rgba()，其它写法原样返回。 */
+function withAlpha(color: string, alpha: number): string {
+  const hex = color.trim();
+  if (hex.charCodeAt(0) !== 35 /* # */) return color;
+  const body = hex.slice(1);
+  const expand =
+    body.length === 3
+      ? body[0]! + body[0]! + body[1]! + body[1]! + body[2]! + body[2]!
+      : body;
+  if (expand.length !== 6) return color;
+  const r = parseInt(expand.slice(0, 2), 16);
+  const g = parseInt(expand.slice(2, 4), 16);
+  const b = parseInt(expand.slice(4, 6), 16);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return color;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/** 玩家光晕渐变缓存：按「上下文 + 主题色」存单位半径渐变，避免每帧新建 CanvasGradient。 */
+const glowCache = new WeakMap<CanvasRenderingContext2D, Map<string, CanvasGradient>>();
+
+/** 取（或首次创建）单位半径的光晕渐变，绘制时用 translate + scale 放大到目标半径。 */
+function glowGradient(ctx: CanvasRenderingContext2D, color: string): CanvasGradient {
+  let byColor = glowCache.get(ctx);
+  if (!byColor) {
+    byColor = new Map<string, CanvasGradient>();
+    glowCache.set(ctx, byColor);
+  }
+  let gradient = byColor.get(color);
+  if (!gradient) {
+    // 中心 alpha 0.35 → 边缘全透明，颜色只影响光斑色相。
+    gradient = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    gradient.addColorStop(0, withAlpha(color, 0.35));
+    gradient.addColorStop(1, withAlpha(color, 0));
+    byColor.set(color, gradient);
+  }
+  return gradient;
+}
+
 /** 兼容性优先：不用 ctx.roundRect，手写圆角矩形 Path2D。 */
 function roundedRectPath(w: number, h: number, radius: number): Path2D {
   const path = new Path2D();
@@ -284,20 +322,21 @@ export class Minimap {
     this.offsetZ = margin + (availH - spanZ * scale) * 0.5 - bounds.minZ * scale;
 
     const mainW = clamp(minDim * 0.05, 4, 8);
-    // 玩家改成带朝向的箭头，半径比原来的圆点略大，缩略图上更醒目。
-    this.playerRadius = clamp(minDim * 0.042, 4.6, 6);
-    this.aiRadius = Math.max(1.8, this.playerRadius * 0.55);
+    // 玩家箭头整体缩到原来的约 70%，小地图上不再压住赛道线。
+    this.playerRadius = clamp(minDim * 0.0294, 3.2, 4.2);
+    this.aiRadius = Math.max(1.7, this.playerRadius * 0.52);
 
     const mainPath = this.projectPath(this.layout.main.points, true);
 
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.42)';
-    ctx.lineWidth = mainW + 2.4;
+    // 路面体量：先铺宽一点的路肩/阴影，再压一条窄亮线当路面，两层宽度都由 mainW 推算。
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.lineWidth = mainW * 1.5;
     ctx.stroke(mainPath);
     ctx.strokeStyle = '#cfd8e3';
-    ctx.lineWidth = mainW;
+    ctx.lineWidth = mainW * 0.82;
     ctx.stroke(mainPath);
 
     // 支路在缩略图上往往和主路贴得很近，画成粗线会变成一坨蓝色斑块。
@@ -414,7 +453,8 @@ export class Minimap {
     const cols = 4;
     const rows = 2;
     const cell = roadW / cols;
-    const depth = Math.max(1.6, mainW * 0.42);
+    // 起终点标记整体略微加粗，缩略图上一眼能找到起点。
+    const depth = Math.max(1.9, mainW * 0.5);
 
     ctx.save();
     ctx.translate(x, y);
@@ -437,7 +477,7 @@ export class Minimap {
     }
 
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-    ctx.lineWidth = Math.max(0.8, mainW * 0.13);
+    ctx.lineWidth = Math.max(1, mainW * 0.17);
     ctx.beginPath();
     ctx.moveTo(-depth, -roadW * 0.5);
     ctx.lineTo(depth * rows, -roadW * 0.5);
@@ -646,13 +686,16 @@ export class Minimap {
     // 所以车头方向在屏幕上是 (sin h, cos h)，画布角 = atan2(cos h, sin h)。
     const angle = Math.atan2(Math.cos(heading), Math.sin(heading));
 
-    // 柔光用同色半透明大圆，避免 shadowBlur 的开销。
-    ctx.globalAlpha = 0.28;
-    ctx.fillStyle = p.color;
+    // 柔光：缓存的单位渐变按半径放大，径向光斑让玩家位置更醒目。
+    const glowR = r * 4.4; // 约等于箭头长度（2.75r）的 1.6 倍
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(glowR, glowR);
+    ctx.fillStyle = glowGradient(ctx, p.color);
     ctx.beginPath();
-    ctx.arc(x, y, r * 1.8, 0, TAU);
+    ctx.arc(0, 0, 1, 0, TAU);
     ctx.fill();
-    ctx.globalAlpha = 1;
+    ctx.restore();
 
     ctx.save();
     ctx.translate(x, y);
@@ -666,7 +709,7 @@ export class Minimap {
     ctx.fillStyle = p.color;
     ctx.fill();
     ctx.lineJoin = 'round';
-    ctx.lineWidth = Math.max(1.1, r * 0.36);
+    ctx.lineWidth = Math.max(0.85, r * 0.3);
     ctx.strokeStyle = '#ffffff';
     ctx.stroke();
     ctx.restore();
@@ -701,7 +744,8 @@ export class Minimap {
     ctx.arc(x, y, r, 0, TAU);
     ctx.fillStyle = p.color;
     ctx.fill();
-    ctx.lineWidth = Math.max(0.8, r * 0.4);
+    // 1px 深色描边：浅色路面上也能看清 AI 圆点。
+    ctx.lineWidth = 1;
     ctx.strokeStyle = 'rgba(6, 10, 16, 0.9)';
     ctx.stroke();
   }

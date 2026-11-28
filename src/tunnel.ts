@@ -636,8 +636,8 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
 
   // ---------------- 体积光柱 + 地面反光 ----------------
   // 都是静态物体，只在创建时摆一次，不参与每帧更新
-  const shaftHeight = INNER_HEIGHT * 0.92;
-  const shaftGeo = new THREE.CylinderGeometry(0.35, 1.9, shaftHeight, 10, 1, true);
+  const shaftHeight = INNER_HEIGHT * 0.8;
+  const shaftGeo = new THREE.CylinderGeometry(0.35, 1.6, shaftHeight, 10, 1, true);
   innerGeos.push(shaftGeo);
   const shaftTex = shaftTexture();
   textures.push(shaftTex);
@@ -645,7 +645,7 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
     map: shaftTex,
     color: 0xfff2d8,
     transparent: true,
-    opacity: 0.22,
+    opacity: 0.085,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     side: THREE.DoubleSide,
