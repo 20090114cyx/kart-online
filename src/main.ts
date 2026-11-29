@@ -4,7 +4,7 @@ import './style.css';
 import { Kart, type KartInput } from './kart';
 import { Track } from './track';
 import { createScenery } from './scenery';
-import { createKartVisual, type KartVisual } from './kartMesh';
+import { createKartVisual, initKartEnvironment, type KartVisual } from './kartMesh';
 import { ChaseCamera } from './camera';
 import { Input } from './input';
 import { Particles } from './particles';
@@ -45,6 +45,9 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 mount.appendChild(renderer.domElement);
+
+// 卡丁车专用的小环境贴图（车漆/金属反射），不影响赛道与天空
+initKartEnvironment(renderer);
 
 // 冲刺后处理（径向模糊 / 速度线 / 色差 / 暗角 / 白闪）
 const postfx = new PostFX(renderer);
