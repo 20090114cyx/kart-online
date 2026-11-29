@@ -96,6 +96,8 @@ interface Racer {
   mapColor: string;
   /** 真人完赛后由 AI 接管巡航 */
   autopilot: boolean;
+  /** 连续卡在路外的时间（秒），超过阈值就复位回赛道 */
+  outTime: number;
 }
 
 interface AiEntry extends AiSpec {
@@ -189,6 +191,7 @@ function makeRacer(params: {
     boostCooldown: 0,
     mapColor: params.mapColor,
     autopilot: false,
+    outTime: 0,
   };
 }
 
@@ -1924,6 +1927,21 @@ function update(dt: number): void {
         const pose = track.getPoseAt(Math.max(0, Math.min(0.999, r.progress)));
         r.kart.reset(pose.pos, pose.heading);
         r.driver?.reset();
+      }
+
+      // 越界兜底：碰撞万一漏判、或从跳台飞出去摔在护栏外，别让车永远卡在那里。
+      // 只有连续 2.5 秒离开所有路面 8 m 以上才复位；腾空时横向距离仍在路内，不会误触发。
+      if (!locked && !r.finished) {
+        if (track.outOfBoundsDepth(p.x, p.z) > 8) r.outTime += dt;
+        else r.outTime = 0;
+        if (r.outTime > 2.5) {
+          const pose = track.getPoseAt(Math.max(0, Math.min(0.999, r.progress)));
+          r.kart.reset(pose.pos, pose.heading);
+          r.driver?.reset();
+          r.outTime = 0;
+        }
+      } else {
+        r.outTime = 0;
       }
 
       if (!locked && !r.finished && r.lastProgress > 0.75 && r.progress < 0.25) {

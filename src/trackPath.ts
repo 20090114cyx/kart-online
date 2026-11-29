@@ -135,6 +135,49 @@ export class TrackPath {
     return Math.hypot(px - this.cx[i]!, pz - this.cz[i]!);
   }
 
+  /**
+   * 点到路径折线的真实最近点。
+   *
+   * 只用 nearestIndex 的采样点算「横向偏移」，在开放路径（支路）的端点处会失真：
+   * 远在端点外侧的车，法向分量可能很小，被误判成「在路内」，护栏碰撞直接漏掉。
+   * 这里对最近采样点两侧的线段做投影，端点也夹住，得到真正的距离和落点。
+   */
+  closestPoint(px: number, pz: number): { x: number; z: number; dist: number; idx: number } {
+    const n = this.count;
+    const i = this.nearestIndex(px, pz);
+    let bx = this.cx[i]!;
+    let bz = this.cz[i]!;
+    let bestD = (px - bx) * (px - bx) + (pz - bz) * (pz - bz);
+    let bestIdx = i;
+
+    const test = (a: number, b: number): void => {
+      const ax = this.cx[a]!;
+      const az = this.cz[a]!;
+      const ex = this.cx[b]! - ax;
+      const ez = this.cz[b]! - az;
+      const len2 = ex * ex + ez * ez;
+      let t = len2 > 1e-9 ? ((px - ax) * ex + (pz - az) * ez) / len2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const qx = ax + ex * t;
+      const qz = az + ez * t;
+      const d = (px - qx) * (px - qx) + (pz - qz) * (pz - qz);
+      if (d < bestD) {
+        bestD = d;
+        bx = qx;
+        bz = qz;
+        bestIdx = t < 0.5 ? a : b;
+      }
+    };
+
+    // 只查相邻两段：每帧每车都要调，不能全量遍历
+    if (i > 0) test(i - 1, i);
+    else if (this.closed) test(n - 1, 0);
+    if (i < n - 1) test(i, i + 1);
+    else if (this.closed) test(n - 1, 0);
+
+    return { x: bx, z: bz, dist: Math.sqrt(bestD), idx: bestIdx };
+  }
+
   project(p: THREE.Vector3): PathProjection {
     const idx = this.nearestIndex(p.x, p.z);
     const nx = -this.tz[idx]!;
@@ -220,21 +263,28 @@ export class TrackPath {
   }
 
   collide(k: KartBody): void {
-    const { offset, nx, nz, idx } = this.project(k.pos);
-    const limit = Math.max(2, this.halfWidthAt(idx) - 1.0);
-    const airborne = k.pos.y - this.cy[idx]! > RAIL_HEIGHT + 0.4;
+    // 用折线最近点算距离：端点和发夹弯处都不会再出现「横向偏移接近 0」的假内点
+    const cp = this.closestPoint(k.pos.x, k.pos.z);
+    const limit = Math.max(2, this.halfWidthAt(cp.idx) - 1.0);
+    if (cp.dist <= limit) return;
 
-    if (Math.abs(offset) <= limit) return;
+    const dx = k.pos.x - cp.x;
+    const dz = k.pos.z - cp.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-6) return;
+    // 从路边指向车外的径向：推回去的方向就是它
+    const nx = dx / len;
+    const nz = dz / len;
 
-    const sign = Math.sign(offset) || 1;
-    const push = Math.abs(offset) - limit;
-    k.pos.x -= nx * push * sign;
-    k.pos.z -= nz * push * sign;
+    const push = cp.dist - limit;
+    k.pos.x -= nx * push;
+    k.pos.z -= nz * push;
 
     // 空中只夹位置、不反弹速度：贴着空气墙滑出去，落地不会被瞬移回来
+    const airborne = k.pos.y - this.cy[cp.idx]! > RAIL_HEIGHT + 0.4;
     if (airborne) return;
     const vn = k.vel.x * nx + k.vel.z * nz;
-    if (vn * sign > 0) {
+    if (vn > 0) {
       k.vel.x -= nx * vn * 1.35;
       k.vel.z -= nz * vn * 1.35;
       k.vel.multiplyScalar(0.9);

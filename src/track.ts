@@ -262,13 +262,15 @@ export class Track {
   collide(k: KartBody): void {
     // 先看车是不是还在任意一条路的可行驶区内。分叉口两条路重叠，
     // 只要有一条路认为它在路内，就不应该被另一条路的墙推出去。
+    // 注意必须用「到折线的真实距离」：支路是开放路径，端点外侧的点
+    // 用采样点法向算横向偏移会得到接近 0 的假值，导致护栏碰撞整段漏判。
     let bestPath = this.main;
     let bestPenetration = Infinity;
 
     for (const path of this.paths) {
-      const proj = path.project(k.pos);
-      const limit = Math.max(2, path.halfWidthAt(proj.idx) - 1.0);
-      const penetration = Math.abs(proj.offset) - limit;
+      const cp = path.closestPoint(k.pos.x, k.pos.z);
+      const limit = Math.max(2, path.halfWidthAt(cp.idx) - 1.0);
+      const penetration = cp.dist - limit;
       if (penetration <= 0) return;
       if (penetration < bestPenetration) {
         bestPenetration = penetration;
@@ -277,6 +279,16 @@ export class Track {
     }
 
     bestPath.collide(k);
+  }
+
+  /** 车离最近一条可行驶路面边缘的净距（正数 = 已经在路外多少米） */
+  outOfBoundsDepth(x: number, z: number): number {
+    let best = Infinity;
+    for (const path of this.paths) {
+      const cp = path.closestPoint(x, z);
+      best = Math.min(best, cp.dist - path.halfWidthAt(cp.idx));
+    }
+    return best === Infinity ? 0 : best;
   }
 
   update(dt: number): void {
