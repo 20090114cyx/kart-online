@@ -1938,6 +1938,47 @@ export class Track {
         // 会把峡谷险道的岔路口堵死（车却能从岩壁里穿过去）。
         const blocked = new Array<boolean>(count).fill(false);
 
+        // 直角弯内侧：沿法线偏移会「折叠」到路面上（岩壁横切赛道）。
+        // 把折进去的顶点沿最近中心线点的径向推回到应有的横向距离，
+        // 岩壁就会绕着弯角包过去，而不是切进赛道。
+        const clampOut = (
+          cx: number,
+          cz: number,
+          minD: number,
+          idx: number,
+        ): [number, number] => {
+          let best = Infinity;
+          let bx = 0;
+          let bz = 0;
+          for (let j = -60; j <= 60; j++) {
+            const q = this.main.points[((idx + j) % n + n) % n]!;
+            const dx = cx - q.x;
+            const dz = cz - q.z;
+            const d = dx * dx + dz * dz;
+            if (d < best) {
+              best = d;
+              bx = q.x;
+              bz = q.z;
+            }
+          }
+          const dist = Math.sqrt(best);
+          if (dist >= minD || dist < 0.05) return [cx, cz];
+          return [bx + ((cx - bx) / dist) * minD, bz + ((cz - bz) / dist) * minD];
+        };
+
+        // 到任意支路铺装边缘的净距（负数表示已经压进支路路面）
+        const branchClearance = (px: number, pz: number): number => {
+          let best = Infinity;
+          for (const branch of this.branches) {
+            const bi = branch.nearestIndex(px, pz);
+            const bq = branch.points[bi]!;
+            best = Math.min(best, Math.hypot(px - bq.x, pz - bq.z) - branch.halfWidthAt(bi));
+          }
+          return best;
+        };
+        // 背坡离支路铺装至少留 5 m：盖过支路路肩和路堤，岩壁才真正站在路边
+        const APRON_BRANCH_MARGIN = 5.0;
+
         for (let k = 0; k < count; k++) {
           const i = (i0 + k) % n;
           const p = this.main.points[i]!;
@@ -1945,11 +1986,10 @@ export class Track {
           const hw = this.main.halfWidthAt(i) + 2.2;
           const nx = -tan.z * side;
           const nz = tan.x * side;
-          blocked[k] = this.nearBranchArea(
-            p.x + nx * (hw + 1.3),
-            p.z + nz * (hw + 1.3),
-            4.5,
-          );
+          // 支路可能从岩壁中段穿出去，所以内立面和岩壁中段都要查一遍
+          blocked[k] =
+            this.nearBranchArea(p.x + nx * (hw + 1.3), p.z + nz * (hw + 1.3), 4.5) ||
+            this.nearBranchArea(p.x + nx * (hw + 5.5), p.z + nz * (hw + 5.5), 4.5);
 
           // 低频起伏 + 小噪声：像风化的峡谷边缘，而不是一排尖刺
           const wave =
@@ -1961,20 +2001,52 @@ export class Track {
           // 台地边缘参差不齐：越靠后的剖面点抖得越厉害
           const backJitter = 0.78 + 0.44 * (0.5 + 0.5 * Math.sin(k * 0.19 + z * 3.1));
 
+          // 先把每行的横向偏移算出来：背坡有没有压到支路要整体判断
+          const offs: number[] = new Array<number>(rows).fill(0);
           for (let r = 0; r < rows; r++) {
             const pr = profile[r]!;
-            const base = (k * rows + r) * 3;
             const depthScale = r >= crestRow ? backJitter : 1;
             // 内立面上做一点小台阶：砂岩被风化后一层凸一层凹，不要一条光滑斜面
             const ledge =
               r > 0 && r < crestRow
                 ? Math.sin(k * 0.31 + r * 2.7) * 0.16 + Math.sin(k * 0.13 + r * 5.1) * 0.1
                 : 0;
-            const off =
-              hw + pr.off * depthScale + ledge + bulge * (1 - Math.min(1, pr.y) * 0.45);
-            positions[base] = p.x + nx * off;
+            offs[r] = hw + pr.off * depthScale + ledge + bulge * (1 - Math.min(1, pr.y) * 0.45);
+          }
+          // 峡谷险道和主路只隔 35 m 左右，背坡会直接铺到支路路面上：
+          // 一旦越界就把顶棱之后的剖面收回来，形成贴着支路路肩的岩壁。
+          let apronCap = Infinity;
+          for (let r = crestRow; r < rows; r++) {
+            const o = offs[r]!;
+            if (branchClearance(p.x + nx * o, p.z + nz * o) >= APRON_BRANCH_MARGIN) continue;
+            let cut = o;
+            while (
+              cut > offs[crestRow]! &&
+              branchClearance(p.x + nx * cut, p.z + nz * cut) < APRON_BRANCH_MARGIN
+            ) {
+              cut -= 0.35;
+            }
+            apronCap = cut;
+            break;
+          }
+          if (apronCap < Infinity) {
+            for (let r = crestRow; r < rows; r++) offs[r] = Math.min(offs[r]!, apronCap);
+          }
+
+          for (let r = 0; r < rows; r++) {
+            const pr = profile[r]!;
+            const base = (k * rows + r) * 3;
+            const off = offs[r]!;
+            // 内立面至少离路面边缘 1.2 m；背坡被支路截断时不能再被推回支路里
+            const minD =
+              r >= crestRow
+                ? Math.min(hw + pr.off * backJitter + 0.4, off)
+                : Math.max(this.main.halfWidthAt(i) + 1.2, hw + pr.off + 0.4);
+            // 弯道内侧折进路面的顶点会被推回岩壁一侧
+            const [wx, wz] = clampOut(p.x + nx * off, p.z + nz * off, minD, i);
+            positions[base] = wx;
             positions[base + 1] = p.y - 0.35 + top * pr.y;
-            positions[base + 2] = p.z + nz * off;
+            positions[base + 2] = wz;
 
             const shade = pr.s * segJitter;
             colors[base] = Math.min(1, rock.r * shade);
@@ -1987,6 +2059,31 @@ export class Track {
           }
         }
 
+        // 自检：直角弯内侧相邻两列可能折叠到一起，横向距离过近就断开，
+        // 宁可留缺口也不要让两张岩壁互相穿插。
+        for (let k = 0; k < count - 1; k++) {
+          if (blocked[k] && blocked[k + 1]) continue;
+          let minGap = Infinity;
+          for (const r of [0, crestRow]) {
+            const a = (k * rows + r) * 3;
+            const b = ((k + 1) * rows + r) * 3;
+            minGap = Math.min(
+              minGap,
+              Math.hypot(positions[a]! - positions[b]!, positions[a + 2]! - positions[b + 2]!),
+            );
+          }
+          if (minGap < 0.35) blocked[k + 1] = true;
+        }
+        // 两个缺口之间只隔几列会留下薄片，直接并成一个干净的大缺口
+        let lastBlocked = -1;
+        for (let k = 0; k < count; k++) {
+          if (!blocked[k]) continue;
+          if (lastBlocked >= 0 && k - lastBlocked - 1 <= 8) {
+            for (let j = lastBlocked + 1; j < k; j++) blocked[j] = true;
+          }
+          lastBlocked = k;
+        }
+
         // 缺口两端把岩壁逐渐降下去，避免留下刀片状的断口。
         for (let k = 0; k < count; k++) {
           let gapDist = Infinity;
@@ -1995,6 +2092,18 @@ export class Track {
           }
           if (!Number.isFinite(gapDist) || gapDist > 8) continue;
           const f = smoothstep(0, 8, gapDist);
+          const baseY = this.main.points[(i0 + k) % n]!.y - 0.35;
+          for (let r = 1; r < rows; r++) {
+            const yi = (k * rows + r) * 3 + 1;
+            positions[yi] = baseY + (positions[yi]! - baseY) * f;
+          }
+        }
+
+        // 区段首尾同样收进地面：否则岩壁从中间「被刀切开」，断口是一面竖墙
+        for (let k = 0; k < count; k++) {
+          const edge = Math.min(k, count - 1 - k);
+          if (edge >= 7) continue;
+          const f = smoothstep(0, 7, edge);
           const baseY = this.main.points[(i0 + k) % n]!.y - 0.35;
           for (let r = 1; r < rows; r++) {
             const yi = (k * rows + r) * 3 + 1;
@@ -2049,10 +2158,14 @@ export class Track {
           const nx = -tan.z * side;
           const nz = tan.x * side;
           const size = 0.4 + screeRandom() * 0.75;
-          const off = hw + 0.6 + screeRandom() * 1.4;
+          // 这块碎石的最大水平半径：x 缩放 size，z 最多 size*1.2
+          const rockRadius = size * 1.2;
+          // 中心至少再让出自身半径，石头的边缘不会压到路面或护栏
+          const off = hw + 0.2 + rockRadius + screeRandom() * 0.8;
           const x = p.x + nx * off;
           const zz = p.z + nz * off;
-          if (this.nearBranchArea(x, zz, 3.2)) continue;
+          // 支路铺装 + 石头半径 + 路肩余量
+          if (this.nearBranchArea(x, zz, rockRadius + 1.5)) continue;
 
           const m = new THREE.Matrix4();
           const q = new THREE.Quaternion().setFromAxisAngle(

@@ -772,6 +772,18 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       arms,
     );
 
+    // 到最近一条路的路面边缘的净距：主路和三条支路半宽不同，
+    // 不能再用固定的主路半宽来避让（支路更窄，会算错）。
+    const roadEdgeClearance = (x: number, z: number): number => {
+      let best = Infinity;
+      for (const path of track.paths) {
+        const i = path.nearestIndex(x, z);
+        const p = path.points[i]!;
+        best = Math.min(best, Math.hypot(x - p.x, z - p.z) - path.halfWidthAt(i));
+      }
+      return best;
+    };
+
     // 巨石群：随机散布，远离赛道
     const rockGeometry = new THREE.DodecahedronGeometry(1, 0);
     const rockMaterial = new THREE.MeshStandardMaterial({
@@ -790,15 +802,20 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       for (let attempt = 0; attempt < 120; attempt++) {
         const x = bounds.minX - 120 + random() * (bounds.maxX - bounds.minX + 240);
         const z = bounds.minZ - 120 + random() * (bounds.maxZ - bounds.minZ + 240);
-        if (
-          track.distanceToCenterline(x, z) < track.halfWidth + 16 ||
-          track.distanceToTunnel(x, z) < 30
-        ) {
+        const s = 1.6 + random() * 5.5;
+        const sy = s * (0.55 + random() * 0.4);
+        const sz = s * (0.8 + random() * 0.5);
+        // 这块石头自身的最大水平半径：十二面体半径 1 × 最大横向缩放
+        const rockRadius = Math.max(s, sz);
+        // 按自身半径 + 护栏 / 路肩余量避让，石头边缘不会压到路面
+        if (roadEdgeClearance(x, z) < rockRadius + 3.0) {
           continue;
         }
-        const s = 1.6 + random() * 5.5;
+        if (track.distanceToTunnel(x, z) < 30) {
+          continue;
+        }
         quaternion.setFromAxisAngle(upAxis, random() * Math.PI * 2);
-        scale.set(s, s * (0.55 + random() * 0.4), s * (0.8 + random() * 0.5));
+        scale.set(s, sy, sz);
         position.set(x, s * 0.35, z);
         matrix.compose(position, quaternion, scale);
         rocks.setMatrixAt(placed++, matrix);
@@ -823,12 +840,22 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
     mesas.name = 'mesas';
     mesas.castShadow = false;
     mesas.receiveShadow = true;
+    // 台地夹在近景 / 远景两圈山脊之间，外缘不能插进任何一圈
+    const ridgeSpan = Math.max(1, theme.fogFar - theme.fogNear);
+    const ridgeInner = theme.fogNear + ridgeSpan * 0.42;
+    const ridgeOuter = theme.fogNear + ridgeSpan * 0.72;
     for (let i = 0; i < mesaCount; i++) {
       const a = (i / mesaCount) * Math.PI * 2 + 0.35;
-      const dist = bounds.radius + 260 + random() * 260;
       const s = 40 + random() * 55;
+      const sy = 14 + random() * 18;
+      const sz = s * (0.7 + random() * 0.6);
+      const rmax = Math.max(s, sz);
+      // 中心落在两圈山脊之间，外缘各留 40 m，避免插进山脊环
+      const band = Math.max(0, ridgeOuter - ridgeInner - rmax * 2 - 80);
+      const dist = ridgeInner + 40 + rmax + random() * band;
       quaternion.setFromAxisAngle(upAxis, random() * Math.PI * 2);
-      scale.set(s, 14 + random() * 18, s * (0.7 + random() * 0.6));
+      scale.set(s, sy, sz);
+      // 圆柱高度 1 居中，y=6 时底部永远埋在地面以下，不会半块浮空
       position.set(bounds.cx + Math.cos(a) * dist, 6, bounds.cz + Math.sin(a) * dist);
       matrix.compose(position, quaternion, scale);
       mesas.setMatrixAt(i, matrix);
