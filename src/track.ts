@@ -538,13 +538,19 @@ export class Track {
     });
     this.materials.push(material);
 
+    // 唇口用不受光照影响的纯色，像路面上的喷涂
+    const lipMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
+    this.materials.push(lipMaterial);
+
     for (const k of this.def.kickers) {
+      const lip = Math.round(k.t * this.main.count);
       this.buildKickerRibbon(
         this.main,
-        Math.round(k.t * this.main.count),
+        lip,
         Math.max(2, Math.round(k.up * this.main.count)),
         material,
       );
+      this.buildKickerLip(this.main, lip, lipMaterial);
     }
 
     for (let bi = 0; bi < this.layout.branches.length; bi++) {
@@ -553,14 +559,74 @@ export class Track {
       if (!def.kickers) continue;
       const path = this.branches[bi]!;
       for (const k of def.kickers) {
+        const lip = Math.round(k.t * (path.count - 1));
         this.buildKickerRibbon(
           path,
-          Math.round(k.t * (path.count - 1)),
+          lip,
           Math.max(2, Math.round(k.up * (path.count - 1))),
           material,
         );
+        this.buildKickerLip(path, lip, lipMaterial);
       }
     }
+  }
+
+  /** 跳台唇口：最上沿压一条亮边，后面紧跟一道暗影，起跳点一眼就能看出来。 */
+  private buildKickerLip(path: TrackPath, lip: number, material: THREE.Material): void {
+    const n = path.count;
+    const i = path.closed ? ((lip % n) + n) % n : Math.max(0, Math.min(n - 1, lip));
+    const p = path.points[i]!;
+    const tan = path.tangents[i]!;
+    const hw = Math.max(1, (path.halfWidths[i] ?? this.halfWidth) - 0.6);
+    const nx = -tan.z;
+    const nz = tan.x;
+    const y = p.y + 0.068;
+
+    // [沿切线起点, 沿切线终点, 颜色]：亮边 + 起跳后的暗影
+    const bands: Array<[number, number, number]> = [
+      [-0.75, -0.05, 0xf7f4e6],
+      [-0.05, 0.6, 0x24252a],
+    ];
+    const positions = new Float32Array(bands.length * 4 * 3);
+    const colors = new Float32Array(bands.length * 4 * 3);
+    const indices: number[] = [];
+    const color = new THREE.Color();
+
+    for (let b = 0; b < bands.length; b++) {
+      const band = bands[b]!;
+      color.setHex(band[2]);
+      const base = b * 4;
+      for (let s = 0; s < 2; s++) {
+        const along = s === 0 ? band[0] : band[1];
+        const cx = p.x + tan.x * along;
+        const cz = p.z + tan.z * along;
+        const v = base + s * 2;
+        positions[v * 3] = cx - nx * hw;
+        positions[v * 3 + 1] = y;
+        positions[v * 3 + 2] = cz - nz * hw;
+        positions[(v + 1) * 3] = cx + nx * hw;
+        positions[(v + 1) * 3 + 1] = y;
+        positions[(v + 1) * 3 + 2] = cz + nz * hw;
+        for (let k = 0; k < 2; k++) {
+          colors[(v + k) * 3] = color.r;
+          colors[(v + k) * 3 + 1] = color.g;
+          colors[(v + k) * 3 + 2] = color.b;
+        }
+      }
+      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.name = 'KickerLip';
+    mesh.renderOrder = 2;
+    this.geometries.push(geometry);
+    this.group.add(mesh);
   }
 
   private buildKickerRibbon(
@@ -1577,6 +1643,78 @@ export class Track {
       const pad: BoostPad = this.layout.boostPads[i]!;
       this.buildPadQuad(pad, this.boostMaterial, `BoostPad${i}`, 2);
     }
+    this.buildBoostPadArrows();
+  }
+
+  /**
+   * 加速带上的立体箭头：平面贴图之上再立三个发光 V 形，
+   * 冲过去的时候能看见箭头从脚下掠过，比一张贴图有速度感。
+   */
+  private buildBoostPadArrows(): void {
+    const pads = this.layout.boostPads;
+    if (pads.length === 0) return;
+
+    // V 形箭头剖面（在 XY 平面，尖端朝 +Y），挤出 8 cm 再放平
+    const w = 0.78;
+    const h = 0.66;
+    const t = 0.26;
+    const shape = new THREE.Shape();
+    shape.moveTo(-w, 0);
+    shape.lineTo(0, h);
+    shape.lineTo(w, 0);
+    shape.lineTo(w - t, 0);
+    shape.lineTo(0, h - t * 1.5);
+    shape.lineTo(-w + t, 0);
+    shape.closePath();
+
+    const geometry = new THREE.ExtrudeGeometry(shape, {
+      depth: 0.08,
+      bevelEnabled: true,
+      bevelSize: 0.02,
+      bevelThickness: 0.02,
+      bevelSegments: 1,
+    });
+    // 放平：形状的 +Y 变成 -Z（尖端指向实例的 -Z），挤出方向变成 +Y
+    geometry.rotateX(-Math.PI / 2);
+    geometry.translate(0, 0, h * 0.5);
+    this.geometries.push(geometry);
+
+    const material = new THREE.MeshStandardMaterial({
+      color: 0x24d6ff,
+      emissive: 0x1ea6d6,
+      emissiveIntensity: 0.9,
+      roughness: 0.35,
+      metalness: 0,
+    });
+    this.materials.push(material);
+
+    const perPad = 3;
+    const arrows = new THREE.InstancedMesh(geometry, material, pads.length * perPad);
+    arrows.name = 'BoostPadArrows';
+
+    const matrix = new THREE.Matrix4();
+    const quat = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    const pos = new THREE.Vector3();
+    const scale = new THREE.Vector3();
+    let index = 0;
+
+    for (const pad of pads) {
+      const tanX = Math.sin(pad.heading);
+      const tanZ = Math.cos(pad.heading);
+      const size = Math.max(1.05, pad.radius * 0.4);
+      // 尖端要指向 +tan，而形状尖端在 -Z，所以整体转 180°
+      quat.setFromAxisAngle(up, pad.heading + Math.PI);
+      for (let a = 0; a < perPad; a++) {
+        const along = (a - 1) * pad.radius * 0.55;
+        pos.set(pad.x + tanX * along, pad.y + 0.1, pad.z + tanZ * along);
+        scale.set(size, size, size);
+        matrix.compose(pos, quat, scale);
+        arrows.setMatrixAt(index++, matrix);
+      }
+    }
+    arrows.instanceMatrix.needsUpdate = true;
+    this.group.add(arrows);
   }
 
   private buildDragZones(): void {

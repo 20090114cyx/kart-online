@@ -249,6 +249,126 @@ function cactusGeometry(): THREE.CylinderGeometry {
   return geometry;
 }
 
+/**
+ * 远景山脊环：一整圈带锯齿顶边的「墙」，围在赛道外侧。
+ *
+ * 早先用 InstancedMesh 拼一条条独立山脊，每个实例两端都要落回地面，
+ * 接缝处必然出现 V 形缺口，远看是一排尖牙。改成单个闭合环后，
+ * 顶边用「一组锥形山峰取最大值」生成：峰尖、谷深，才是山脉剪影，
+ * 而不是正弦叠加出来的圆滚滚沙丘。
+ *
+ * 材质用 MeshBasicMaterial：几百米外的山体本来就只剩大气散射的颜色，
+ * 不再参与光照，避免背光面黑成一块板。
+ */
+function createRidgeRing(
+  seed: number,
+  radius: number,
+  minHeight: number,
+  maxHeight: number,
+  fogColor: THREE.Color,
+  rockColor: THREE.Color,
+  footBlend: number,
+  peakBlend: number,
+): THREE.BufferGeometry {
+  const rand = mulberry32(seed);
+  const segments = 240;
+  // 沿圆周撒一圈锥形山峰，半宽略大于间距，相邻山峰会自然叠成山脊
+  const peaks: Array<{ a: number; w: number; h: number }> = [];
+  const peakCount = 24 + Math.floor(rand() * 8);
+  for (let i = 0; i < peakCount; i++) {
+    peaks.push({
+      a: (i / peakCount) * Math.PI * 2 + (rand() - 0.5) * 0.14,
+      w: 0.09 + rand() * 0.13,
+      h: 0.3 + rand() * 0.7,
+    });
+  }
+
+  const heights: number[] = [];
+  for (let i = 0; i <= segments; i++) {
+    const a = (i / segments) * Math.PI * 2;
+    let t = 0;
+    for (const pk of peaks) {
+      let d = Math.abs(a - pk.a);
+      if (d > Math.PI) d = Math.PI * 2 - d;
+      const q = 1 - d / pk.w;
+      if (q <= 0) continue;
+      // 锥形剖面取最大：峰顶是尖的，两峰之间落成 V 形谷
+      const v = pk.h * Math.pow(q, 1.3);
+      if (v > t) t = v;
+    }
+    heights.push(Math.min(1, t));
+  }
+
+  // 雾直接烘进顶点色：环离得远，靠 scene.fog 会因为相机偏在赛道一侧
+  // 而忽浓忽淡；自己控制「山脚融进雾、峰顶留一点岩石色」更稳。
+  const footColor = fogColor.clone().lerp(rockColor, 1 - footBlend);
+  const peakColor = fogColor.clone().lerp(rockColor, 1 - peakBlend);
+  const color = new THREE.Color();
+  const bottom = -18;
+
+  // 假光照：沿脊线坡度算一点明暗——朝太阳的坡提亮、背光坡压暗。
+  // 山体本身只是一面竖墙，不加这层明暗就永远是一块平涂的纸片。
+  const sunAz = Math.atan2(SUN_OFFSET.z, SUN_OFFSET.x);
+  const sunX = Math.cos(sunAz);
+  const sunZ = Math.sin(sunAz);
+  const rawShade: number[] = [];
+  for (let i = 0; i <= segments; i++) {
+    const prev = heights[(i - 2 + segments) % segments]!;
+    const next = heights[(i + 2) % segments]!;
+    const dh = next - prev;
+    const a = (i / segments) * Math.PI * 2;
+    const dir = dh >= 0 ? 1 : -1;
+    const uphillX = -Math.sin(a) * dir;
+    const uphillZ = Math.cos(a) * dir;
+    const facing = uphillX * sunX + uphillZ * sunZ;
+    const steep = Math.min(1, Math.abs(dh) * 20);
+    rawShade.push(1 + 0.18 * facing * steep);
+  }
+  // 5 点平滑：否则每一列都是一条竖条纹，像挂了帘子
+  const shade: number[] = [];
+  for (let i = 0; i <= segments; i++) {
+    let sum = 0;
+    for (let k = -2; k <= 2; k++) sum += rawShade[(i + k + segments) % segments]!;
+    shade.push(sum / 5);
+  }
+
+  const positions: number[] = [];
+  const colors: number[] = [];
+  for (let i = 0; i <= segments; i++) {
+    const a = (i / segments) * Math.PI * 2;
+    const x = Math.cos(a) * radius;
+    const z = Math.sin(a) * radius;
+    const t = heights[i]!;
+    const h = minHeight + t * (maxHeight - minHeight);
+    const k = shade[i]!;
+    // 山脚被雾压住，明暗只作用在山体上半部分
+    const kFoot = 1 + (k - 1) * 0.3;
+    // 下沿（山脚）与上沿（脊线）各一个顶点
+    positions.push(x, bottom, z);
+    colors.push(footColor.r * kFoot, footColor.g * kFoot, footColor.b * kFoot);
+    positions.push(x, h, z);
+    color.copy(footColor).lerp(peakColor, 0.5 + t * 0.5);
+    colors.push(color.r * k, color.g * k, color.b * k);
+  }
+
+  const indices: number[] = [];
+  for (let i = 0; i < segments; i++) {
+    const a0 = i * 2;
+    const a1 = a0 + 1;
+    const b0 = a0 + 2;
+    const b1 = a0 + 3;
+    // 绕序朝圆心，从赛道上看到的是内表面
+    indices.push(a0, b0, a1, b0, b1, a1);
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  // vertexColors 为 true 时必须提供 color 属性，否则整块会渲染成黑色
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.setIndex(indices);
+  return geometry;
+}
+
 export function createScenery(scene: THREE.Scene, track: Track): Scenery {
   const group = new THREE.Group();
   group.name = 'scenery';
@@ -725,74 +845,55 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
   // 两圈远景山脊：让地平线有层次，而不是「地面直接切进雾里」。
   //
   // 距离必须按雾的参数算，不能按固定米数：翡翠森林 fogFar 只有 900，
-  // 之前把山放在 620~1040 m，一半的山被雾 100% 吃掉，看上去是一排白色巨石。
-  // 现在近圈放在雾程的 26%、远圈放在 58%，两圈都只吃到一半左右的雾，山体才有颜色。
+  // 写死 620~1040 m 会被雾吃成白色巨石。近圈取雾程 42%、远圈 72%。
   const fogSpan = Math.max(1, theme.fogFar - theme.fogNear);
+  const fogColor = new THREE.Color(theme.fogColor);
+  const desert = theme.scenery === 'desert';
   const ridgeLayers = [
-    { count: 30, dist: theme.fogNear + fogSpan * 0.45, hScale: 1.0, lScale: 1.0 },
-    { count: 26, dist: theme.fogNear + fogSpan * 0.75, hScale: 1.45, lScale: 1.0 },
+    // 近圈：矮一点、偏蓝灰（沙漠换成暖灰紫），负责近处层次
+    {
+      radius: theme.fogNear + fogSpan * 0.42,
+      seed: 0x51a7c1,
+      minHeight: 18,
+      maxHeight: 54,
+      rock: desert ? 0x6d5f66 : 0x2f4257,
+      footBlend: desert ? 0.3 : 0.135,
+      peakBlend: desert ? 0.18 : 0.08,
+    },
+    // 远圈：更高更淡，用剪影压住地平线
+    {
+      radius: theme.fogNear + fogSpan * 0.72,
+      seed: 0x7b3d92,
+      minHeight: 30,
+      maxHeight: 92,
+      rock: desert ? 0x8b7c7c : 0x44586e,
+      footBlend: desert ? 0.45 : 0.266,
+      peakBlend: desert ? 0.3 : 0.133,
+    },
   ];
-  const ridgeGeometry = new THREE.CylinderGeometry(1, 1.25, 1, 6);
-  const ridgeMaterial = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 1,
-    metalness: 0,
-    flatShading: true,
-  });
-  const ridgeBase = new THREE.Color();
-  const ridgeHsl = { h: 0, s: 0, l: 0 };
-  if (theme.scenery === 'forest') {
-    // 深绿灰：比树冠暗、饱和度低，再往雾色里混一点，远看才像被空气压灰的森林山脊
-    ridgeBase.set(theme.canopyColor);
-    ridgeBase.getHSL(ridgeHsl, THREE.SRGBColorSpace);
-    ridgeBase.setHSL(ridgeHsl.h, ridgeHsl.s * 0.7, ridgeHsl.l * 0.72, THREE.SRGBColorSpace);
-    ridgeBase.lerp(new THREE.Color(theme.fogColor), 0.3);
-  } else {
-    ridgeBase.set(theme.rockColor);
-    ridgeBase.getHSL(ridgeHsl, THREE.SRGBColorSpace);
-    ridgeBase.setHSL(ridgeHsl.h, ridgeHsl.s * 0.9, ridgeHsl.l * 1.1, THREE.SRGBColorSpace);
-    ridgeBase.lerp(new THREE.Color(theme.fogColor), 0.2);
-  }
-  const ridgeColor = new THREE.Color();
-  const ridgeGroup: THREE.InstancedMesh[] = [];
-
   for (let layer = 0; layer < ridgeLayers.length; layer++) {
     const spec = ridgeLayers[layer]!;
-    // 近圈不能压到赛道，至少离包围盒 200 m
-    const baseDist = Math.max(spec.dist, bounds.radius + 200 + layer * 90);
-    const mesh = new THREE.InstancedMesh(ridgeGeometry, ridgeMaterial, spec.count);
+    const geometry = createRidgeRing(
+      spec.seed,
+      spec.radius,
+      spec.minHeight,
+      spec.maxHeight,
+      fogColor,
+      new THREE.Color(spec.rock),
+      spec.footBlend,
+      spec.peakBlend,
+    );
+    // 几百米外的山体只剩大气散射的颜色：不参与光照，雾也自己烘好了
+    const material = new THREE.MeshBasicMaterial({ vertexColors: true, fog: false });
+    const mesh = new THREE.Mesh(geometry, material);
     mesh.name = `distant-ridges-${layer}`;
+    mesh.position.set(bounds.cx, 0, bounds.cz);
     mesh.castShadow = false;
     mesh.receiveShadow = false;
-
-    for (let i = 0; i < spec.count; i++) {
-      const angle = (i / spec.count) * Math.PI * 2 + (random() - 0.5) * 0.18;
-      const dist = baseDist + (random() - 0.5) * 70;
-      // 近处矮一点、远处高一点，避免两圈一样高显得像围墙
-      const width = (80 + random() * 70) * spec.hScale;
-      const height =
-        (theme.scenery === 'forest' ? 20 + random() * 24 : 28 + random() * 32) * spec.hScale;
-      const flatten = 0.55 + random() * 0.35;
-      const sx = (width * 0.5) / 1.25; // 几何底半径为 1.25
-      quaternion.setFromAxisAngle(upAxis, random() * Math.PI * 2);
-      scale.set(sx, height, sx * flatten);
-      position.set(
-        bounds.cx + Math.cos(angle) * dist,
-        height * 0.5 - 6, // 底部埋进地面 6 m，避免露出悬空边
-        bounds.cz + Math.sin(angle) * dist,
-      );
-      matrix.compose(position, quaternion, scale);
-      mesh.setMatrixAt(i, matrix);
-      ridgeColor.copy(ridgeBase).offsetHSL(0, 0, (random() - 0.5) * 0.08 * spec.lScale);
-      mesh.setColorAt(i, ridgeColor);
-    }
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     scene.add(mesh);
     group.add(mesh);
-    ridgeGroup.push(mesh);
+    disposables.push(geometry, material, mesh);
   }
-  disposables.push(ridgeGeometry, ridgeMaterial, ...ridgeGroup);
 
   // ---------------------------------------------------------------------------
   // Atmosphere
