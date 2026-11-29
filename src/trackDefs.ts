@@ -222,7 +222,8 @@ export const FOREST_TRACK: TrackDef = {
   ],
   kickers: [
     { t: 0.28, height: 1.2, up: 0.012, down: 0.05 },
-    { t: 0.62, height: 1.8, up: 0.014, down: 0.06 },
+    // 原来在 t: 0.62，正好压在「林间捷径」分流口上：选线时被弹起，黄黑贴花还会被支路切断，挪到岔口之前
+    { t: 0.50, height: 1.8, up: 0.014, down: 0.06 },
   ],
   branches: [
     {

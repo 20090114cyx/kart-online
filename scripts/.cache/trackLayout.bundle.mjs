@@ -10869,7 +10869,8 @@ var FOREST_TRACK = {
   ],
   kickers: [
     { t: 0.28, height: 1.2, up: 0.012, down: 0.05 },
-    { t: 0.62, height: 1.8, up: 0.014, down: 0.06 }
+    // 原来在 t: 0.62，正好压在「林间捷径」分流口上：选线时被弹起，黄黑贴花还会被支路切断，挪到岔口之前
+    { t: 0.5, height: 1.8, up: 0.014, down: 0.06 }
   ],
   branches: [
     {
@@ -11033,7 +11034,7 @@ var CANYON_TRACK = {
     { t0: 0.455, t1: 0.515 }
   ],
   theme: DESERT_THEME,
-  features: ["2 \u4E2A\u76F4\u89D2\u5F2F", "\u96A7\u9053 + \u9AD8\u67B6\u6865", "\u5CE1\u8C37\u5CA9\u58C1 + \u6C99\u5730"]
+  features: ["3 \u4E2A\u76F4\u89D2\u5F2F", "\u96A7\u9053 + \u9AD8\u67B6\u6865", "\u5CE1\u8C37\u5CA9\u58C1 + \u6C99\u5730"]
 };
 var TRACK_DEFS = [FOREST_TRACK, CANYON_TRACK];
 export {

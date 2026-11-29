@@ -2,7 +2,8 @@
  * 房间服务器边界测试（黑盒，不改服务器源码）。
  *
  * 运行： node server/test-room-server.mjs
- * 目标： ws://127.0.0.1:8787/ws （服务器需已在运行）
+ * 目标： 脚本通过 spawn-server.mjs 自行启动房间服务器（默认 8787，
+ *        被占用时自动换空闲端口），测试结束后自动关闭。
  *
  * 覆盖用例：
  *   1  创建房间成功，拿到 4 位房间码
@@ -21,8 +22,9 @@
  */
 
 import WebSocket from 'ws';
+import { withServer } from './spawn-server.mjs';
 
-const URL = 'ws://127.0.0.1:8787/ws';
+let URL = 'ws://127.0.0.1:8787/ws';
 const TIMEOUT_MS = 4000;
 // 房间码字母表（与服务器 CODE_ALPHABET 一致，不含 0/1/I/O），'0000' 永远不会是真实房间码。
 const NONEXISTENT_CODE = '0000';
@@ -269,15 +271,15 @@ const NET_INPUT = { throttle: 1, brake: 0, steer: -0.5, drift: true };
 
 const ROOM_CODE_RE = /^[A-Z0-9]{4}$/;
 
-async function main() {
-  // 先确认服务器可达
+async function main({ wsUrl }) {
+  URL = wsUrl;
+
+  // 先确认服务器可达（withServer 已等到端口就绪，这里只做一次显式探测）
   try {
     const probe = await Client.connect('probe');
     await probe.close();
   } catch (err) {
-    console.error(`无法连接房间服务器 ${URL}: ${err.message}`);
-    console.error('请确认服务器已在运行（端口 8787，路径 /ws）。');
-    process.exit(2);
+    throw new Error(`无法连接房间服务器 ${URL}: ${err.message}`);
   }
 
   // 1. 创建房间成功，拿到 4 位房间码
@@ -576,16 +578,20 @@ async function main() {
   const rest = [...openClients];
   for (const c of rest) await c.close();
 
-  process.exit(passed === total ? 0 : 1);
+  return { passed, total };
 }
 
-main().catch((err) => {
-  console.error('测试脚本自身出错:', err);
-  // 尽力关闭
-  for (const c of [...openClients]) {
-    try {
-      c.ws?.close();
-    } catch {}
-  }
-  process.exit(2);
-});
+withServer(main)
+  .then(({ passed, total }) => {
+    process.exit(passed === total ? 0 : 1);
+  })
+  .catch((err) => {
+    console.error('测试脚本自身出错:', err);
+    // 尽力关闭
+    for (const c of [...openClients]) {
+      try {
+        c.ws?.close();
+      } catch {}
+    }
+    process.exit(2);
+  });

@@ -4,3 +4,6 @@ logs/
 *.log
 .DS_Store
 Thumbs.db
+
+# Blender 预览渲染图：可随时用 KART_PREVIEW=1 重新生成，不进仓库
+tools/blender/preview/

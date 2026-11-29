@@ -11,6 +11,47 @@ export interface Scenery {
 
 const SUN_OFFSET = new THREE.Vector3(90, 140, 70);
 
+// 云层：3D 值噪声直接按视线方向采样，不再把方向投到水平面上——
+// 平面投影在天顶会把噪声格子径向拉长，被阈值切出边界笔直的白色折片。
+// 云在地平线附近的仰角淡出阈值（sin 仰角）：10° 以下完全透明，22° 以上完全显示。
+// 想调云离地平线多近才出现，改这两个角度即可。
+const CLOUD_FADE_LO = Math.sin((10 * Math.PI) / 180);
+const CLOUD_FADE_HI = Math.sin((22 * Math.PI) / 180);
+
+// 云覆盖率阈值（smoothstep 的 lo/hi，作用在 3 个八度的 fbm3 上，值域 0~0.875）。
+// 过渡带 hi-lo ≥ 0.30：云边是宽的渐变，不会被阈值切成硬边细丝。
+// 沙漠少云（阈值高），森林多云（阈值低），中间按 cloudAmount 用 mix 插值。
+const CLOUD_COVER_DESERT_LO = 0.58;
+const CLOUD_COVER_DESERT_HI = 0.92;
+const CLOUD_COVER_FOREST_LO = 0.44;
+const CLOUD_COVER_FOREST_HI = 0.84;
+
+// 大尺度云团遮罩：低于 lo 完全晴空，高于 hi 才可能成云，让云成团、留出大片晴空。
+const CLOUD_MASK_LO = 0.34;
+const CLOUD_MASK_HI = 0.62;
+
+// 天顶淡出：h 超过 0.72 后逐渐压到 35% 不透明度，避免天顶出现孤立云块。
+const CLOUD_ZENITH_FADE_LO = 0.72;
+const CLOUD_ZENITH_FADE_HI = 0.98;
+const CLOUD_ZENITH_KEEP = 0.35;
+
+// 远景台地基色压暗系数：0.66 ≈ 明度降 34%，只压明度、不动色相，避免发白。
+const MESA_DARKEN = 0.66;
+
+// 台地竖向渐变：底部混入雾色的比例（空气透视），顶部保留更多基色。
+const MESA_TOP_FOG_MIX = 0.1;
+const MESA_BOTTOM_FOG_MIX = 0.35;
+// 台地朝向明暗：按面法线和假太阳方向点乘，向阳面提亮、背阳面压暗。
+const MESA_LIT = 1.06;
+const MESA_SHADE = 0.82;
+
+// 天空低空淡蓝色（线性空间）：主渐变从它过渡到 theme.skyZenith。
+// 直接拿地平线暖色和天顶深蓝做线性插值会经过灰点，天空就会发灰紫。
+const SKY_LOW_BLUE: readonly [number, number, number] = [0.42, 0.62, 0.92];
+
+// 云的不透明度上限：压到 0.50 后云是半透的，不会出现死白的硬边薄片。
+const CLOUD_MAX_OPACITY = 0.5;
+
 /** Deterministic PRNG (mulberry32). */
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -414,28 +455,40 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       uniform float cloudAmount;
       varying vec3 vDir;
 
-      // 便宜的 value noise + fbm，用来画云。纯程序化，不需要贴图。
-      float hash21(vec2 p) {
-        p = fract(p * vec2(127.31, 311.7));
-        p += dot(p, p + 34.23);
-        return fract(p.x * p.y);
+      // 云用 3D 值噪声，直接按视线方向采样（不再做平面投影）。
+      // hash31：Dave Hoskins 的无 sin 哈希，比 sin(dot()) 在移动端精度/性能都稳。
+      float hash31(vec3 p) {
+        p = fract(p * 0.1031);
+        p += dot(p, p.yzx + 31.32);
+        return fract((p.x + p.y) * p.z);
       }
-      float valueNoise(vec2 p) {
-        vec2 i = floor(p);
-        vec2 f = fract(p);
-        vec2 u = f * f * (3.0 - 2.0 * f);
+      // 三线性插值的值噪声：f*f*(3-2f) 平滑，格子之间没有硬边。
+      float valueNoise3(vec3 p) {
+        vec3 i = floor(p);
+        vec3 f = fract(p);
+        vec3 u = f * f * (3.0 - 2.0 * f);
         return mix(
-          mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
-          mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
-          u.y
+          mix(
+            mix(hash31(i + vec3(0.0, 0.0, 0.0)), hash31(i + vec3(1.0, 0.0, 0.0)), u.x),
+            mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), u.x),
+            u.y
+          ),
+          mix(
+            mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), u.x),
+            mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + vec3(1.0, 1.0, 1.0)), u.x),
+            u.y
+          ),
+          u.z
         );
       }
-      float fbm(vec2 p) {
+      // 3 个八度的 fbm，权重 0.5/0.25/0.125（值域 0~0.875）。
+      // 不用 5 个八度：最高频层正是「折纸碎片」的主要来源。
+      float fbm3(vec3 p) {
         float v = 0.0;
         float a = 0.5;
-        for (int i = 0; i < 5; i++) {
-          v += a * valueNoise(p);
-          p = p * 2.03 + 11.3;
+        for (int i = 0; i < 3; i++) {
+          v += a * valueNoise3(p);
+          p = p * 2.02 + 7.3;
           a *= 0.5;
         }
         return v;
@@ -444,45 +497,64 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       void main() {
         vec3 dir = normalize(vDir);
         float h = dir.y;
-        float t = pow(clamp(h * 0.5 + 0.5, 0.0, 1.0), 0.8);
-        vec3 col = mix(horizonColor, zenithColor, t);
+        // 仰角 → 渐变参数：h<0 归零；0.55 次幂让蓝色在 15° 左右就出来，
+        // 而不是等到接近天顶。原来是 h*0.5+0.5，地平线上方 1° 就有 57% 天顶色。
+        float t = pow(clamp(h, 0.0, 1.0), 0.55);
+        // 主渐变：低空淡蓝 → 天顶饱和蓝。不能直接 mix(horizonColor, zenithColor)：
+        // 亮暖色和深蓝在线性空间插值必然经过灰点，天空就发灰紫。
+        // 暖色只留给下面那层很薄的地平线霾。
+        vec3 lowSky = mix(zenithColor, vec3(${SKY_LOW_BLUE.join(', ')}), 1.0 - t);
+        vec3 col = lowSky;
 
         // 太阳：一个硬核心 + 三层衰减光晕，代替原来空荡荡的天空
         float sd = max(dot(dir, normalize(sunDirection)), 0.0);
         float disc = smoothstep(0.99955, 0.99985, sd);
-        float glow = pow(sd, 1400.0) * 0.9 + pow(sd, 40.0) * 0.22 + pow(sd, 6.0) * 0.10;
+        // 光晕系数比原来低 25%：天空整体变亮后，原来的亮度会把太阳周围烧成一片白
+        float glow = pow(sd, 1400.0) * 0.68 + pow(sd, 40.0) * 0.17 + pow(sd, 6.0) * 0.075;
         col += sunColor * (disc * 0.85 + glow);
 
-        // 云：把方向投到一层水平面上做 fbm，越靠近地平线越稀
-        float above = smoothstep(0.20, 0.55, h);
+        // 云：3D 噪声按视线方向采样，越靠近地平线越稀。
+        // 按仰角平滑淡出：sin(10°) 以下完全透明，10°~22° 渐入，
+        // 地平线附近不会留下被拉伸的云斑。
+        float above = smoothstep(${CLOUD_FADE_LO.toFixed(4)}, ${CLOUD_FADE_HI.toFixed(4)}, h);
         if (above > 0.001) {
-          // 用 dir.xz / (h + 常量) 而不是 /h：纯平面投影在天顶会炸成放射状条纹。
-          // 分母给 h 一个下限，否则贴着地平线时投影坐标会冲到极大，
-          // 云的噪声细到亚像素，屏幕边缘会出现一块块尖锐的白色碎片。
-          vec2 p = dir.xz / (max(h, 0.26) + 0.42) * 2.6;
-          // 噪声域转 37°：value noise 是轴对齐的格子，不转的话天空里会看到
-          // 一整格一格的菱形色块（格子边投影到天球上就是直线）
-          p = mat2(0.8, 0.6, -0.6, 0.8) * p;
-          p += vec2(uTime * 0.012, uTime * 0.005);
-          // 两个尺度、两个角度的 fbm 叠在一起：只用一层低频噪声时，
-          // 超过阈值的只有孤零零的一格，天上就出现一块块菱形色斑
-          vec2 q = mat2(0.5, -0.866, 0.866, 0.5) * p;
-          float n = fbm(p * 1.5) * 0.7 + fbm(q * 3.9 + 4.1) * 0.3;
-          // cloudAmount 越小，阈值越高 → 云越少（沙漠几乎晴空）
-          float lo = mix(0.72, 0.56, cloudAmount);
-          float hi = mix(0.92, 0.82, cloudAmount);
+          // 采样坐标就是归一化方向 × 尺度，不再除 h：天顶附近不会径向拉伸。
+          // 轻微随时间平移，云是缓慢飘动的。
+          vec3 p = dir * 2.4 + vec3(uTime * 0.006, 0.0, uTime * 0.003);
+          // 云细节：3 个八度 = 24 次 hash/像素。
+          float n = fbm3(p);
+          // cloudAmount 越小，阈值越高 → 云越少（沙漠几乎晴空）。
+          // 过渡带 0.34~0.40，云边是渐变的，不会被阈值切出硬边细丝。
+          float lo = mix(${CLOUD_COVER_DESERT_LO}, ${CLOUD_COVER_FOREST_LO}, cloudAmount);
+          float hi = mix(${CLOUD_COVER_DESERT_HI}, ${CLOUD_COVER_FOREST_HI}, cloudAmount);
           float cover = smoothstep(lo, hi, n);
-          float lit = fbm(q * 2.6 + 5.7);
-          vec3 cloudCol = mix(vec3(0.82, 0.86, 0.93), vec3(1.0, 0.99, 0.97), smoothstep(0.35, 0.85, lit));
+          // 云色：阈值处的边缘偏冷灰、云心偏白；复用同一个 n，不再另算一层噪声。
+          vec3 cloudCol = mix(vec3(0.82, 0.86, 0.93), vec3(1.0, 0.99, 0.97), cover);
+          // 大尺度云团遮罩：让云成团、留出大片晴空，而不是满天碎斑。
+          // 只取 1 个八度（8 次 hash），整像素 24+8=32 次，刚好卡住移动端上限；
+          // 乘 0.875 把值域对齐到 fbm3 的 0~0.875，阈值才能沿用同一套数值。
+          float mask = valueNoise3(dir * 0.9 + vec3(13.7, 5.1, 21.3)) * 0.875;
+          cover *= smoothstep(${CLOUD_MASK_LO}, ${CLOUD_MASK_HI}, mask);
+          // 云色先和天顶色混 25%，白得更像「天空里的云」，不是贴上去的白纸
+          cloudCol = mix(cloudCol, zenithColor, 0.25);
           // 太阳附近的云被照亮一点
           cloudCol += sunColor * pow(sd, 8.0) * 0.25;
-          col = mix(col, cloudCol, cover * above * 0.9 * cloudAmount);
+          // 不透明度上限 0.50，再随仰角两头淡出：地平线侧渐入，天顶侧最多留 35%
+          float cloudOpacity = cover * above * ${CLOUD_MAX_OPACITY.toFixed(2)} * cloudAmount;
+          cloudOpacity *= mix(1.0, ${CLOUD_ZENITH_KEEP.toFixed(2)}, smoothstep(${CLOUD_ZENITH_FADE_LO.toFixed(2)}, ${CLOUD_ZENITH_FADE_HI.toFixed(2)}, h));
+          col = mix(col, cloudCol, cloudOpacity);
         }
 
         // 地平线霾：让地面和天空接得柔和，别出现一条硬边
         col = mix(col, horizonColor, smoothstep(0.09, -0.03, h) * 0.85);
 
         gl_FragColor = vec4(col, 1.0);
+        // 接上 three 的颜色管线：色调映射 + linear→sRGB 输出编码。
+        // 本项目场景先渲进 HalfFloat RenderTarget 再走 PostFX（见 postfx.ts），
+        // 这条路径下 TONE_MAPPING 未定义、输出空间是线性，两句都是空操作；
+        // 一旦改成直出画布，它们才真正生效，天空不会又变暗变脏。
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
   });
@@ -829,21 +901,44 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
     disposables.push(rockGeometry, rockMaterial, rocks);
 
     // 远处台地：用被压扁的巨石做地平线轮廓
+    // 台地不再用 InstancedMesh：每块要烘焙「竖向渐变 + 朝向明暗」的顶点色，
+    // 而实例共享同一份几何体，做不到逐块变化。只有 10 块，各一份几何体开销可忽略。
     const mesaGeometry = new THREE.CylinderGeometry(1, 1.15, 1, 7);
+    // 台地基色压暗：按 HSL 只降明度（× MESA_DARKEN），保留岩石的暖色相，
+    // 强光下不再发白，同时明暗面的对比度按比例保留。
+    const mesaBase = new THREE.Color(theme.rockColor);
+    const mesaHsl = { h: 0, s: 0, l: 0 };
+    mesaBase.getHSL(mesaHsl, THREE.SRGBColorSpace);
+    mesaBase.setHSL(
+      mesaHsl.h,
+      mesaHsl.s,
+      THREE.MathUtils.clamp(mesaHsl.l * MESA_DARKEN, 0, 1),
+      THREE.SRGBColorSpace,
+    );
+    // 台地底部要往雾色靠，直接用主题雾色，和远处山脊的空气透视一致
+    const mesaFog = new THREE.Color(theme.fogColor);
+    // 假太阳的水平方位：只用来决定台地哪一侧被照亮
+    const mesaSun = new THREE.Vector3(SUN_OFFSET.x, 0, SUN_OFFSET.z).normalize();
     const mesaMaterial = new THREE.MeshStandardMaterial({
-      color: theme.rockColor,
+      // 颜色全部来自顶点色（烘焙了基色、朝向明暗、竖向渐变），材质本身保持白色
+      color: 0xffffff,
+      vertexColors: true,
       roughness: 1,
       metalness: 0,
+      // 显式打开场景雾：台地都在 fogNear~fogFar 之间，越远越往 fogColor 靠，
+      // 和远处山脊的空气透视保持一致。
+      fog: true,
     });
     const mesaCount = 10;
-    const mesas = new THREE.InstancedMesh(mesaGeometry, mesaMaterial, mesaCount);
+    const mesas = new THREE.Group();
     mesas.name = 'mesas';
-    mesas.castShadow = false;
-    mesas.receiveShadow = true;
     // 台地夹在近景 / 远景两圈山脊之间，外缘不能插进任何一圈
     const ridgeSpan = Math.max(1, theme.fogFar - theme.fogNear);
     const ridgeInner = theme.fogNear + ridgeSpan * 0.42;
     const ridgeOuter = theme.fogNear + ridgeSpan * 0.72;
+    const mesaColor = new THREE.Color();
+    const mesaVertex = new THREE.Vector3();
+    const mesaNormal = new THREE.Vector3();
     for (let i = 0; i < mesaCount; i++) {
       const a = (i / mesaCount) * Math.PI * 2 + 0.35;
       const s = 40 + random() * 55;
@@ -857,13 +952,56 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       scale.set(s, sy, sz);
       // 圆柱高度 1 居中，y=6 时底部永远埋在地面以下，不会半块浮空
       position.set(bounds.cx + Math.cos(a) * dist, 6, bounds.cz + Math.sin(a) * dist);
-      matrix.compose(position, quaternion, scale);
-      mesas.setMatrixAt(i, matrix);
+
+      // 逐顶点烘焙顶点色：竖向渐变（越低越暗、越靠雾色）+ 朝向明暗
+      const geometry = mesaGeometry.clone();
+      const positionAttr = geometry.getAttribute('position');
+      const normalAttr = geometry.getAttribute('normal');
+      const colors = new Float32Array(positionAttr.count * 3);
+      // 按台地自身可见高度归一化：地面 y=0 到顶部 y=6+sy/2
+      const topY = position.y + sy * 0.5;
+      for (let v = 0; v < positionAttr.count; v++) {
+        mesaVertex
+          .fromBufferAttribute(positionAttr, v)
+          .multiply(scale)
+          .applyQuaternion(quaternion)
+          .add(position);
+        // 非均匀缩放下法线要先用逆缩放、再转到世界空间
+        mesaNormal
+          .fromBufferAttribute(normalAttr, v)
+          .set(mesaNormal.x / scale.x, mesaNormal.y / scale.y, mesaNormal.z / scale.z)
+          .applyQuaternion(quaternion)
+          .normalize();
+        // 朝向：只取水平分量和假太阳方位点乘，顶面（水平分量≈0）保持中间值
+        const horizontal = Math.hypot(mesaNormal.x, mesaNormal.z);
+        const facing =
+          horizontal > 1e-4
+            ? (mesaNormal.x * mesaSun.x + mesaNormal.z * mesaSun.z) / horizontal
+            : 0;
+        const lit = THREE.MathUtils.lerp(MESA_SHADE, MESA_LIT, facing * 0.5 + 0.5);
+        const heightNorm = THREE.MathUtils.clamp(mesaVertex.y / Math.max(topY, 1), 0, 1);
+        // 竖向渐变：底部更暗、更往雾色靠，顶部保留更多基色
+        const fogMix = THREE.MathUtils.lerp(MESA_BOTTOM_FOG_MIX, MESA_TOP_FOG_MIX, heightNorm);
+        mesaColor.copy(mesaBase).multiplyScalar(lit).lerp(mesaFog, fogMix);
+        colors[v * 3] = mesaColor.r;
+        colors[v * 3 + 1] = mesaColor.g;
+        colors[v * 3 + 2] = mesaColor.b;
+      }
+      geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+
+      const mesa = new THREE.Mesh(geometry, mesaMaterial);
+      mesa.name = `mesa-${i}`;
+      mesa.position.copy(position);
+      mesa.quaternion.copy(quaternion);
+      mesa.scale.copy(scale);
+      mesa.castShadow = false;
+      mesa.receiveShadow = true;
+      mesas.add(mesa);
+      disposables.push(geometry);
     }
-    mesas.instanceMatrix.needsUpdate = true;
     scene.add(mesas);
     group.add(mesas);
-    disposables.push(mesaGeometry, mesaMaterial, mesas);
+    disposables.push(mesaGeometry, mesaMaterial);
   }
 
   // ---------------------------------------------------------------------------

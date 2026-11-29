@@ -81,7 +81,8 @@ export class Track {
     this.textures.push(asphalt);
     this.buildRoad(this.main, asphalt, 0, 'RoadMain');
     for (let i = 0; i < this.branches.length; i++) {
-      this.buildRoad(this.branches[i]!, asphalt, 0.012, `RoadBranch${i}`);
+      // 支路整体压低 2 cm：重叠段永远被主路盖住，消除同高闪面和接缝。
+      this.buildRoad(this.branches[i]!, asphalt, -0.02, `RoadBranch${i}`);
     }
 
     this.buildKickerDecals();
@@ -425,6 +426,31 @@ export class Track {
     return texture;
   }
 
+  /**
+   * 支路与主路铺装重叠的大致长度（米）：从两端各自沿弧长走到
+   * 两条中心线间距超过「主路半宽 + 支路半宽」为止，取较大的一侧。
+   * 用于让支路路缘条带在这段内淡出，避免红白线横穿主路。
+   */
+  private branchSeamLength(path: TrackPath): number {
+    const n = path.count;
+    const threshold = this.halfWidth + path.halfWidthAt(0);
+    const walk = (from: number, step: number): number => {
+      let len = 0;
+      for (let k = 1; k < n; k++) {
+        const i = from + step * k;
+        if (i < 0 || i >= n) break;
+        const a = path.points[i - step]!;
+        const b = path.points[i]!;
+        len += Math.hypot(b.x - a.x, b.z - a.z);
+        if (this.main.distanceToCenterline(b.x, b.z) > threshold) return len;
+      }
+      return len;
+    };
+    const seam = Math.max(walk(0, 1), walk(n - 1, -1));
+    // 下限 10 m 保证弯道过渡，上限取支路长度的 30% 防止异常数据整条支路都没路缘。
+    return Math.min(path.length * 0.3, Math.max(10, seam));
+  }
+
   private buildRoad(
     path: TrackPath,
     map: THREE.Texture,
@@ -433,6 +459,9 @@ export class Track {
   ): void {
     const n = path.count;
     const closed = path.closed;
+    // 支路首尾的路缘淡出长度；主路为 0，保持原有整幅贴图。
+    const seam = closed ? 0 : this.branchSeamLength(path);
+    const CURB_INSET = 0.04; // 贴图 4% ≈ 41px，刚好越过 26px 路缘 + 8px 白线
     const positions = new Float32Array(n * 2 * 3);
     const uvs = new Float32Array(n * 2 * 2);
     const indices: number[] = [];
@@ -459,10 +488,23 @@ export class Track {
       }
 
       const v = dist / 9;
+      // 朝向主路的一侧（右侧）在整段重叠区都淡出；外侧只在端点 6 m 内淡出。
+      const edgeDist = seam > 0 ? Math.min(dist, path.length - dist) : 0;
+      const nearInset = seam > 0 ? CURB_INSET * (1 - smoothstep(seam, seam + 12, edgeDist)) : 0;
+      const farInset = seam > 0 ? CURB_INSET * (1 - smoothstep(6, 12, edgeDist)) : 0;
+      let nearRight = true;
+      if (seam > 0) {
+        const mi = this.main.nearestIndex(p.x, p.z);
+        const mp = this.main.points[mi]!;
+        const tx = mp.x - p.x;
+        const tz = mp.z - p.z;
+        // 端点方向退化时默认右侧（支路内场，主路在其右侧）。
+        if (Math.hypot(tx, tz) > 1) nearRight = nx * tx + nz * tz > 0;
+      }
       const uo = i * 4;
-      uvs[uo] = 0;
+      uvs[uo] = nearRight ? farInset : nearInset;
       uvs[uo + 1] = v;
-      uvs[uo + 2] = 1;
+      uvs[uo + 2] = nearRight ? 1 - nearInset : 1 - farInset;
       uvs[uo + 3] = v;
     }
 
@@ -496,6 +538,26 @@ export class Track {
     this.geometries.push(geometry);
     this.materials.push(material);
     this.group.add(mesh);
+  }
+
+  /**
+   * 主路跳台是否压在支路铺装上。先用支路 tStart/tEnd（各留 0.015 余量）
+   * 粗筛，再检查该处到支路中心线的距离，避免把支路中段的跳台也误删。
+   */
+  private kickerOverlapsBranch(t: number): boolean {
+    const n = this.main.count;
+    const idx = ((Math.round(t * n) % n) + n) % n;
+    const p = this.main.points[idx]!;
+    for (let i = 0; i < this.layout.branches.length; i++) {
+      const b = this.layout.branches[i]!;
+      if (t < b.tStart - 0.015 || t > b.tEnd + 0.015) continue;
+      const branch = this.branches[i]!;
+      const bi = branch.nearestIndex(p.x, p.z);
+      const q = branch.points[bi]!;
+      const d = Math.hypot(p.x - q.x, p.z - q.z);
+      if (d < this.halfWidth + branch.halfWidthAt(bi) - 2) return true;
+    }
+    return false;
   }
 
   private buildKickerDecals(): void {
@@ -544,12 +606,15 @@ export class Track {
 
     for (const k of this.def.kickers) {
       const lip = Math.round(k.t * this.main.count);
-      this.buildKickerRibbon(
-        this.main,
-        lip,
-        Math.max(2, Math.round(k.up * this.main.count)),
-        material,
-      );
+      // 跳台落在支路分流 / 合流区间时只保留物理隆起和唇口，黄黑贴花跳过。
+      if (!this.kickerOverlapsBranch(k.t)) {
+        this.buildKickerRibbon(
+          this.main,
+          lip,
+          Math.max(2, Math.round(k.up * this.main.count)),
+          material,
+        );
+      }
       this.buildKickerLip(this.main, lip, lipMaterial);
     }
 
@@ -565,14 +630,20 @@ export class Track {
           lip,
           Math.max(2, Math.round(k.up * (path.count - 1))),
           material,
+          -0.02,
         );
-        this.buildKickerLip(path, lip, lipMaterial);
+        this.buildKickerLip(path, lip, lipMaterial, -0.02);
       }
     }
   }
 
   /** 跳台唇口：最上沿压一条亮边，后面紧跟一道暗影，起跳点一眼就能看出来。 */
-  private buildKickerLip(path: TrackPath, lip: number, material: THREE.Material): void {
+  private buildKickerLip(
+    path: TrackPath,
+    lip: number,
+    material: THREE.Material,
+    lift = 0,
+  ): void {
     const n = path.count;
     const i = path.closed ? ((lip % n) + n) % n : Math.max(0, Math.min(n - 1, lip));
     const p = path.points[i]!;
@@ -580,7 +651,7 @@ export class Track {
     const hw = Math.max(1, (path.halfWidths[i] ?? this.halfWidth) - 0.6);
     const nx = -tan.z;
     const nz = tan.x;
-    const y = p.y + 0.068;
+    const y = p.y + 0.068 + lift;
 
     // [沿切线起点, 沿切线终点, 颜色]：亮边 + 起跳后的暗影
     const bands: Array<[number, number, number]> = [
@@ -629,11 +700,30 @@ export class Track {
     this.group.add(mesh);
   }
 
+  /** 把点沿径向收进最近的路面边缘内侧（inset 米），防止贴花在弯道上外溢。 */
+  private clampToRoadEdge(
+    path: TrackPath,
+    x: number,
+    z: number,
+    inset: number,
+  ): { x: number; z: number } {
+    const i = path.nearestIndex(x, z);
+    const p = path.points[i]!;
+    const dx = x - p.x;
+    const dz = z - p.z;
+    const d = Math.hypot(dx, dz);
+    const maxD = Math.max(0.5, path.halfWidthAt(i) - inset);
+    if (d <= maxD || d < 1e-4) return { x, z };
+    const k = maxD / d;
+    return { x: p.x + dx * k, z: p.z + dz * k };
+  }
+
   private buildKickerRibbon(
     path: TrackPath,
     lip: number,
     len: number,
     material: THREE.Material,
+    lift = 0,
   ): void {
     const n = path.count;
     const count = len + 1;
@@ -647,17 +737,20 @@ export class Track {
       else i = Math.max(0, Math.min(n - 1, i));
       const p = path.points[i]!;
       const tan = path.tangents[i]!;
-      const hw = Math.max(1, (path.halfWidths[i] ?? this.halfWidth) - 0.85);
+      const hw = Math.max(1, (path.halfWidths[i] ?? this.halfWidth) - 0.8);
       const nx = -tan.z;
       const nz = tan.x;
-      const y = p.y + 0.055;
+      const y = p.y + 0.055 + lift;
       const o = j * 6;
-      positions[o] = p.x - nx * hw;
+      // 弯道处按最近中心线再收一次，保证贴花端点离路面边缘至少 0.3 m。
+      const lp = this.clampToRoadEdge(path, p.x - nx * hw, p.z - nz * hw, 0.3);
+      const rp = this.clampToRoadEdge(path, p.x + nx * hw, p.z + nz * hw, 0.3);
+      positions[o] = lp.x;
       positions[o + 1] = y;
-      positions[o + 2] = p.z - nz * hw;
-      positions[o + 3] = p.x + nx * hw;
+      positions[o + 2] = lp.z;
+      positions[o + 3] = rp.x;
       positions[o + 4] = y;
-      positions[o + 5] = p.z + nz * hw;
+      positions[o + 5] = rp.z;
 
       // 横向按 2.6 m 一格铺纹理。以前 u 只到 3，一格宽 8 m，
       // 从车里看就是几块巨大的黄色色块，完全看不出是箭头。
@@ -713,6 +806,8 @@ export class Track {
       const positions = new Float32Array(n * cols * 3);
       const colors = new Float32Array(n * cols * 3);
       const indices: number[] = [];
+      // 这一侧的每个采样点是否朝向主路（只对支路有意义）。
+      const nearMain = new Array<boolean>(n).fill(false);
 
       for (let i = 0; i < n; i++) {
         const p = path.points[i]!;
@@ -722,19 +817,45 @@ export class Track {
         const nz = tan.x * side;
 
         const shoulder = hw;
-        const mid = hw + 1.6;
         const outward = 2.6 + p.y * 1.15;
+
+        // 支路朝向主路的一侧：外法线指向主路中心线时，外扩宽度在最后约 10 m 收成 0。
+        // 路肩仍贴着路面，只收土坡的横向宽度，避免合流口露出悬空路缘或斜切面。
+        let spread = 1;
+        if (checkMainClearance) {
+          const mi = this.main.nearestIndex(p.x, p.z);
+          const mp = this.main.points[mi]!;
+          const toMainX = mp.x - p.x;
+          const toMainZ = mp.z - p.z;
+          // 端点方向退化时借前后几米外的采样点判断，避免两侧都当成「不朝向」。
+          let refX = p.x;
+          let refZ = p.z;
+          if (Math.hypot(toMainX, toMainZ) < 2) {
+            const k = Math.max(0, Math.min(n - 1, i + 3 < n ? i + 3 : i - 3));
+            const rp = path.points[k]!;
+            refX = rp.x;
+            refZ = rp.z;
+          }
+          nearMain[i] = nx * (mp.x - refX) + nz * (mp.z - refZ) > 0;
+          if (nearMain[i]) {
+            const d = this.main.distanceToCenterline(p.x + nx * shoulder, p.z + nz * shoulder);
+            spread = smoothstep(this.halfWidth + 1.0, this.halfWidth + 11.0, d);
+          }
+        }
+        const groundY = 0.04;
+        const midOff = hw + 1.6 * spread;
+        const outerOff = hw + (1.6 + outward) * spread;
 
         const base = i * cols * 3;
         positions[base] = p.x + nx * shoulder;
         positions[base + 1] = p.y + ROAD_Y + yOffset;
         positions[base + 2] = p.z + nz * shoulder;
-        positions[base + 3] = p.x + nx * mid;
+        positions[base + 3] = p.x + nx * midOff;
         positions[base + 4] = p.y - 0.08 + yOffset;
-        positions[base + 5] = p.z + nz * mid;
-        positions[base + 6] = p.x + nx * (mid + outward);
-        positions[base + 7] = 0.04;
-        positions[base + 8] = p.z + nz * (mid + outward);
+        positions[base + 5] = p.z + nz * midOff;
+        positions[base + 6] = p.x + nx * outerOff;
+        positions[base + 7] = groundY;
+        positions[base + 8] = p.z + nz * outerOff;
 
         colors[base] = dirtLight.r;
         colors[base + 1] = dirtLight.g;
@@ -757,8 +878,13 @@ export class Track {
         const aj = j * cols * 3;
         const mx = (positions[ai]! + positions[aj]!) * 0.5;
         const mz = (positions[ai + 2]! + positions[aj + 2]!) * 0.5;
-        // 支路靠主路的一侧：路堤压在主路面上会形成一道土坎，先让开。
-        if (checkMainClearance && this.main.distanceToCenterline(mx, mz) <= this.halfWidth + 1.0) {
+        // 只有朝向主路的一侧让开：另一侧是合流口的内沿，必须连续铺到端点，
+        // 否则会在主路边缘留下斜切面（深色三角）。
+        if (
+          checkMainClearance &&
+          nearMain[i] &&
+          this.main.distanceToCenterline(mx, mz) <= this.halfWidth + 1.0
+        ) {
           continue;
         }
         // 主路内侧：支路出口处不要铺土坡，否则会把岔路口埋掉。
@@ -1455,17 +1581,20 @@ export class Track {
       const i = path.closed ? ((raw % n) + n) % n : Math.min(n - 1, raw);
       const p = path.points[i]!;
       const tan = path.tangents[i]!;
-      const hw = Math.max(1, (path.halfWidths[i] ?? this.halfWidth) - 0.55);
+      const hw = Math.max(1, (path.halfWidths[i] ?? this.halfWidth) - 0.8);
       const nx = -tan.z;
       const nz = tan.x;
       const y = p.y + 0.065;
       const o = j * 6;
-      positions[o] = p.x - nx * hw;
+      // 分叉箭头同样按最近中心线收边，弯道上不越过路面边缘 0.3 m。
+      const lp = this.clampToRoadEdge(path, p.x - nx * hw, p.z - nz * hw, 0.3);
+      const rp = this.clampToRoadEdge(path, p.x + nx * hw, p.z + nz * hw, 0.3);
+      positions[o] = lp.x;
       positions[o + 1] = y;
-      positions[o + 2] = p.z - nz * hw;
-      positions[o + 3] = p.x + nx * hw;
+      positions[o + 2] = lp.z;
+      positions[o + 3] = rp.x;
       positions[o + 4] = y;
-      positions[o + 5] = p.z + nz * hw;
+      positions[o + 5] = rp.z;
 
       const v = j / Math.max(1, count - 1);
       const uo = j * 4;
@@ -1707,7 +1836,9 @@ export class Track {
       quat.setFromAxisAngle(up, pad.heading + Math.PI);
       for (let a = 0; a < perPad; a++) {
         const along = (a - 1) * pad.radius * 0.55;
-        pos.set(pad.x + tanX * along, pad.y + 0.1, pad.z + tanZ * along);
+        // 支路整体压低 2 cm，箭头跟着贴回支路路面。
+        const yLift = pad.path === 'main' ? 0 : -0.02;
+        pos.set(pad.x + tanX * along, pad.y + 0.1 + yLift, pad.z + tanZ * along);
         scale.set(size, size, size);
         matrix.compose(pos, quat, scale);
         arrows.setMatrixAt(index++, matrix);
@@ -1770,7 +1901,8 @@ export class Track {
     const rightZ = tanX;
     const halfW = pad.radius * 0.95;
     const halfL = pad.radius * 1.25;
-    const y = pad.y + 0.075;
+    // 支路整体压低 2 cm，加速带 / 减速带也跟着下沉。
+    const y = pad.y + 0.075 + (pad.path === 'main' ? 0 : -0.02);
 
     const bx = pad.x - tanX * halfL;
     const bz = pad.z - tanZ * halfL;

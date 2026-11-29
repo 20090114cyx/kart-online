@@ -1,6 +1,8 @@
 import WebSocket from 'ws';
+import { withServer } from './spawn-server.mjs';
 
-const URL = 'ws://127.0.0.1:8787/ws';
+// 由 spawn-server.mjs 在测试开始前填好（默认 8787，被占用时自动换空闲端口）。
+let URL = 'ws://127.0.0.1:8787/ws';
 
 function open() {
   return new Promise((resolve, reject) => {
@@ -32,8 +34,6 @@ function waitFor(ws, type, timeoutMs = 3000) {
   });
 }
 
-const host = await open();
-const guest = await open();
 let passed = 0;
 let failed = 0;
 function check(name, ok, detail) {
@@ -46,45 +46,56 @@ function check(name, ok, detail) {
   }
 }
 
-// 先挂监听再发消息，避免广播比监听器先到
-const created = waitFor(host, 'room');
-host.send(JSON.stringify({ t: 'create', name: '房主' }));
-const room = await created;
+async function run() {
+  const host = await open();
+  const guest = await open();
 
-const guestJoined = waitFor(guest, 'room');
-const hostSeesJoin = waitFor(host, 'room');
-guest.send(JSON.stringify({ t: 'join', code: room.code, name: '客机' }));
-await guestJoined;
-const roomAfterJoin = await hostSeesJoin;
-check('两人在房间', roomAfterJoin.players.length === 2, `players=${roomAfterJoin.players.length}`);
+  // 先挂监听再发消息，避免广播比监听器先到
+  const created = waitFor(host, 'room');
+  host.send(JSON.stringify({ t: 'create', name: '房主' }));
+  const room = await created;
 
-const hostStart = waitFor(host, 'start');
-const guestStart = waitFor(guest, 'start');
-host.send(JSON.stringify({ t: 'start', trackId: 'forest' }));
-await hostStart;
-await guestStart;
-check('首次 start 成功', true, '双方收到 start');
+  const guestJoined = waitFor(guest, 'room');
+  const hostSeesJoin = waitFor(host, 'room');
+  guest.send(JSON.stringify({ t: 'join', code: room.code, name: '客机' }));
+  await guestJoined;
+  const roomAfterJoin = await hostSeesJoin;
+  check('两人在房间', roomAfterJoin.players.length === 2, `players=${roomAfterJoin.players.length}`);
 
-// 首次 start 之后再挂监听，只统计「第二次」
-let extraStart = false;
-guest.on('message', (raw) => {
-  try {
-    if (JSON.parse(String(raw)).t === 'start') extraStart = true;
-  } catch {
-    /* ignore */
-  }
+  const hostStart = waitFor(host, 'start');
+  const guestStart = waitFor(guest, 'start');
+  host.send(JSON.stringify({ t: 'start', trackId: 'forest' }));
+  await hostStart;
+  await guestStart;
+  check('首次 start 成功', true, '双方收到 start');
+
+  // 首次 start 之后再挂监听，只统计「第二次」
+  let extraStart = false;
+  guest.on('message', (raw) => {
+    try {
+      if (JSON.parse(String(raw)).t === 'start') extraStart = true;
+    } catch {
+      /* ignore */
+    }
+  });
+
+  const rejected = waitFor(host, 'error');
+  host.send(JSON.stringify({ t: 'start', trackId: 'forest' }));
+  const err = await rejected;
+  check('房主重复 start 被拒绝', err.message === '比赛已开始', `message=${err.message}`);
+
+  await new Promise((r) => setTimeout(r, 400));
+  check('客机没有收到第二次 start', !extraStart, `extraStart=${extraStart}`);
+
+  host.close();
+  guest.close();
+  await new Promise((r) => setTimeout(r, 200));
+}
+
+await withServer(async ({ wsUrl }) => {
+  URL = wsUrl;
+  await run();
 });
 
-const rejected = waitFor(host, 'error');
-host.send(JSON.stringify({ t: 'start', trackId: 'forest' }));
-const err = await rejected;
-check('房主重复 start 被拒绝', err.message === '比赛已开始', `message=${err.message}`);
-
-await new Promise((r) => setTimeout(r, 400));
-check('客机没有收到第二次 start', !extraStart, `extraStart=${extraStart}`);
-
-host.close();
-guest.close();
-await new Promise((r) => setTimeout(r, 200));
 console.log(`\n通过 ${passed}/${passed + failed}`);
 process.exit(failed === 0 ? 0 : 1);

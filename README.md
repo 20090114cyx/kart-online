@@ -370,13 +370,15 @@ AI 也会互相超车、避让前车、被撞歪后自己回正；卡在墙上�
 | 手机布局 | 844×390、667×375 通过；触屏按下 / 松开状态验证（单人 / 联机） |
 | 帧率 | 单人未测（动态分辨率）；双人分屏待真机测 |
 
-联机测试脚本（需要房间服务器已在 8787 运行）：
+自动化测试：
 
 ```bash
-node server/test-room-server.mjs      # 协议与边界，13 项
-node server/test-duplicate-start.mjs  # 重复开始守卫，4 项
-node server/test-ping-pong.mjs        # 延迟测量协议，7 项（自带 8791 临时服务器）
+npm.cmd test
 ```
+
+一条命令依次跑完：`tsc --noEmit` 类型检查 → `test-room-server.mjs`（协议与边界，13 项）→ `test-duplicate-start.mjs`（重复开始守卫，4 项）→ `test-ping-pong.mjs`（延迟测量协议，7 项）→ `track-preview.mjs`（赛道布局验证）。联机测试会自行启动 / 关闭房间服务器（默认 8787，被占用时自动换空闲端口），不需要手工先开服务器；任何一项失败都会以非 0 退出码结束。`npm run build` 较慢且会写 `dist/`，构建请单独跑。
+
+> `scripts/minimap-preview.mjs` 是浏览器模块（用了 `document` / `window`），不能用 `node` 跑：先 `npm.cmd run dev`，再打开 <http://localhost:5173/minimap-preview.html>。
 
 ### 延迟显示（联机时 HUD 名次下方）
 

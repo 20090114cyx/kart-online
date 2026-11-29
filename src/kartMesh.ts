@@ -135,53 +135,94 @@ function tintClone(src: THREE.Group, palette: FullPalette): THREE.Group {
 }
 
 // ---------------------------------------------------------------------------
-// 轮子：轮胎用旋转体做出圆肩，轮辋是 5 根辐条 + 刹车盘，比原来的圆柱耐看很多
+// 轮子：F1 宽胎（前窄后宽）+ 矮胎壁 + 圆肩，轮辋是 10 根细辐条 + 轮毂螺母。
+// 前后各造一套几何体，同轴左右两个轮子 clone 共用；两侧都做轮辋，换边看不会空洞。
 // ---------------------------------------------------------------------------
-function buildWheelParts(tireMat: THREE.Material, rimMat: THREE.Material, darkMat: THREE.Material) {
-  const hw = 0.125; // 轮胎半宽
-  const bead = 0.185; // 胎唇（轮辋外径）
+interface WheelSet {
+  group: THREE.Group;
+  tireGeo: THREE.BufferGeometry;
+  drumGeo: THREE.BufferGeometry;
+  rimGeo: THREE.BufferGeometry;
+  discGeo: THREE.BufferGeometry;
+}
 
-  // 轮胎截面（x = 半径, y = 横向偏移），绕 Y 轴旋转成胎体
+/**
+ * @param hw    轮胎半宽（前 0.115 / 后 0.165）
+ * @param beadR 轮辋外径，也就是胎唇半径（前 0.222 / 后 0.232）
+ */
+function buildWheelParts(
+  tireMat: THREE.Material,
+  rimMat: THREE.Material,
+  darkMat: THREE.Material,
+  hw: number,
+  beadR: number,
+): WheelSet {
+  const beadY = hw - 0.01; // 胎唇平面：比胎侧最凸处内收 10mm
+  const shoulderR = WHEEL_R - 0.03; // 圆肩起点半径
+  const sideLow = beadR + (shoulderR - beadR) * 0.28; // 胎壁下段
+  const sideMid = beadR + (shoulderR - beadR) * 0.6; // 胎壁最凸处
+  const treadHalf = hw - 0.034; // 胎面平段半宽，两端留给圆肩
+
+  // 轮胎截面（x = 半径, y = 横向偏移），绕 Y 轴旋转成胎体。
+  // 胎唇到胎肩只有很短一段胎壁，胎肩走圆弧，胎面在 WHEEL_R 上略收，低扁平比。
   const profile: THREE.Vector2[] = [
-    new THREE.Vector2(bead, -hw),
-    new THREE.Vector2(0.246, -hw - 0.009),
-    new THREE.Vector2(0.296, -hw + 0.008),
-    new THREE.Vector2(WHEEL_R, -0.068),
-    new THREE.Vector2(WHEEL_R, 0.068),
-    new THREE.Vector2(0.296, hw - 0.008),
-    new THREE.Vector2(0.246, hw + 0.009),
-    new THREE.Vector2(bead, hw),
+    new THREE.Vector2(beadR, -beadY),
+    new THREE.Vector2(sideLow, -(hw - 0.001)),
+    new THREE.Vector2(sideMid, -hw),
+    new THREE.Vector2(shoulderR, -(hw - 0.004)),
+    new THREE.Vector2(WHEEL_R - 0.012, -(hw - 0.014)),
+    new THREE.Vector2(WHEEL_R - 0.002, -(hw - 0.028)),
+    new THREE.Vector2(WHEEL_R, -treadHalf),
+    new THREE.Vector2(WHEEL_R, treadHalf),
+    new THREE.Vector2(WHEEL_R - 0.002, hw - 0.028),
+    new THREE.Vector2(WHEEL_R - 0.012, hw - 0.014),
+    new THREE.Vector2(shoulderR, hw - 0.004),
+    new THREE.Vector2(sideMid, hw),
+    new THREE.Vector2(sideLow, hw - 0.001),
+    new THREE.Vector2(beadR, beadY),
   ];
   const tireGeo = new THREE.LatheGeometry(profile, 30);
   tireGeo.rotateZ(Math.PI / 2); // 轴向转到 X
 
-  // 胎体内筒：把旋转体两端的大孔堵住，从侧面看不穿
-  const drumGeo = new THREE.CylinderGeometry(bead + 0.004, bead + 0.004, hw * 2 - 0.006, 26);
+  // 内筒：半径跟着胎唇走，两端缩到盘面里，把胎体内部的空腔封成深色
+  const drumGeo = new THREE.CylinderGeometry(
+    beadR + 0.014,
+    beadR + 0.014,
+    (hw - 0.037) * 2,
+    24,
+  );
   drumGeo.rotateZ(Math.PI / 2);
 
-  // 轮辋：深色盘面打底 + 金属辐条/中心盖，合并成两个网格
+  // 轮辋：深色刹车盘打底 + 金属细辐条 + 轮毂螺母，合并成两个网格
   const rimGeos: THREE.BufferGeometry[] = [];
   const discGeos: THREE.BufferGeometry[] = [];
+  const spokeInner = 0.03; // 辐条内端（藏在轮毂螺母下面）
+  const spokeOuter = beadR - 0.006; // 辐条外端，贴近胎唇
+  const spokeLen = spokeOuter - spokeInner;
   for (const sx of [-1, 1]) {
-    const faceX = sx * (hw - 0.007);
+    const discX = sx * (hw - 0.037);
+    const spokeX = sx * (hw - 0.022);
 
-    const disc = new THREE.CylinderGeometry(0.178, 0.178, 0.014, 26);
+    // 刹车盘盘面：半径比胎唇大一圈，侧面看过去不会从胎唇缝隙里看穿
+    const disc = new THREE.CylinderGeometry(beadR + 0.018, beadR + 0.018, 0.01, 26);
     disc.rotateZ(Math.PI / 2);
-    disc.translate(faceX, 0, 0);
+    disc.translate(discX, 0, 0);
     discGeos.push(disc);
 
-    const hub = new THREE.CylinderGeometry(0.046, 0.046, 0.03, 16);
-    hub.rotateZ(Math.PI / 2);
-    hub.translate(faceX + sx * 0.008, 0, 0);
-    rimGeos.push(hub);
-
-    for (let i = 0; i < 5; i++) {
-      const spoke = new THREE.BoxGeometry(0.016, 0.132, 0.04);
-      spoke.translate(0, 0.088, 0);
-      spoke.rotateX((i / 5) * Math.PI * 2);
-      spoke.translate(faceX + sx * 0.006, 0, 0);
+    // 10 根细辐条：0.022 宽、0.012 厚，比 5 根粗辐条更像 F1 轮辋
+    for (let i = 0; i < 10; i++) {
+      const spoke = new THREE.BoxGeometry(0.012, spokeLen, 0.022);
+      spoke.translate(0, (spokeInner + spokeOuter) / 2, 0);
+      spoke.rotateX((i / 10) * Math.PI * 2);
+      spoke.translate(spokeX, 0, 0);
       rimGeos.push(spoke);
     }
+
+    // 中心轮毂螺母：小六角，压住辐条根部
+    const hub = new THREE.CylinderGeometry(0.035, 0.035, 0.02, 6);
+    hub.rotateZ(Math.PI / 2);
+    hub.translate(sx * (hw - 0.012), 0, 0);
+    rimGeos.push(hub);
   }
   const rimGeo = mergeGeometries(rimGeos, false) ?? new THREE.BufferGeometry();
   const discGeo = mergeGeometries(discGeos, false) ?? new THREE.BufferGeometry();
@@ -394,7 +435,11 @@ export function createKartVisual(palette: Partial<KartPalette> = {}): KartVisual
   bodyGroup.add(flameLight);
 
   // ---------------- 轮子 ----------------
-  const wheelParts = buildWheelParts(tireMat, rimMat, darkMat);
+  // 前轮窄、后轮宽：两套几何体，同轴两个轮子 clone 共用
+  const wheelParts = {
+    front: buildWheelParts(tireMat, rimMat, darkMat, 0.115, 0.222),
+    rear: buildWheelParts(tireMat, rimMat, darkMat, 0.165, 0.232),
+  };
   const wheels: Wheel[] = [];
   const layout: Array<[number, number, boolean]> = [
     [-0.86, 0.86, true],
@@ -407,7 +452,7 @@ export function createKartVisual(palette: Partial<KartPalette> = {}): KartVisual
     const pivot = new THREE.Group();
     pivot.position.set(x, WHEEL_R, z);
 
-    const mesh = wheelParts.group.clone(true);
+    const mesh = (front ? wheelParts.front : wheelParts.rear).group.clone(true);
     mesh.traverse((o) => {
       if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).castShadow = true;
     });
@@ -497,10 +542,13 @@ export function createKartVisual(palette: Partial<KartPalette> = {}): KartVisual
     },
     dispose(): void {
       disposed = true;
-      wheelParts.tireGeo.dispose();
-      wheelParts.drumGeo.dispose();
-      wheelParts.rimGeo.dispose();
-      wheelParts.discGeo.dispose();
+      // 前后两套轮子几何体都要释放
+      for (const set of [wheelParts.front, wheelParts.rear]) {
+        set.tireGeo.dispose();
+        set.drumGeo.dispose();
+        set.rimGeo.dispose();
+        set.discGeo.dispose();
+      }
       flameGeo.dispose();
       shadowGeo.dispose();
       shadowMat.dispose();
