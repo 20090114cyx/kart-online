@@ -8,6 +8,7 @@ import {
 } from './trackLayout';
 import { TrackPath, type KartBody } from './trackPath';
 import { createTunnel, type TunnelVisual } from './tunnel';
+import { buildCanyonRocks, type CanyonRocks } from './canyonRocks';
 import type { Kicker, TrackDef, TrackTheme } from './trackDefs';
 
 const ROAD_Y = 0.02;
@@ -62,6 +63,7 @@ export class Track {
   private readonly boostMap: THREE.CanvasTexture;
   private readonly boostMaterial: THREE.MeshBasicMaterial;
   private readonly tunnel: TunnelVisual | null;
+  private canyonRocks: CanyonRocks | null = null;
 
   constructor(def: TrackDef) {
     this.def = def;
@@ -130,6 +132,11 @@ export class Track {
     this.buildDragZones();
     this.buildCanyonWalls();
     this.buildBridgeSupports();
+
+    if (this.def.canyonZones && this.def.canyonZones.length > 0) {
+      this.canyonRocks = buildCanyonRocks(this);
+      this.group.add(this.canyonRocks.group);
+    }
 
     this.tunnel = this.layout.tunnel
       ? createTunnel(this.main, this.layout.tunnel.tStart, this.layout.tunnel.tEnd)
@@ -221,6 +228,11 @@ export class Track {
     return false;
   }
 
+  /** 供岩壁模块等外部装饰避让支路出口 */
+  isNearBranch(px: number, pz: number, margin: number): boolean {
+    return this.nearBranchArea(px, pz, margin);
+  }
+
   /** 到隧道中心线的最短距离（隧道山体避让） */
   distanceToTunnel(px: number, pz: number): number {
     return this.tunnel ? this.tunnel.distanceToCenterline(px, pz) : Infinity;
@@ -304,6 +316,8 @@ export class Track {
     this.materials.length = 0;
     this.textures.length = 0;
     this.tunnel?.dispose();
+    this.canyonRocks?.dispose();
+    this.canyonRocks = null;
     this.group.clear();
   }
 
@@ -2139,7 +2153,9 @@ export class Track {
           const wave =
             Math.sin(k * 0.11 + z * 1.7) * 0.1 + Math.sin(k * 0.37 + 2.1) * 0.035;
           const top = height * (0.9 + wave);
-          const bulge = Math.sin(k * 0.07 + z * 2.3) * 0.7;
+          // 横向起伏收小到 ±0.22 m：以前是 ±0.7 m，会把 Blender 岩壁模块
+          // 从正面穿出来，露出一片浅色三角。细节现在由模块负责。
+          const bulge = Math.sin(k * 0.07 + z * 2.3) * 0.22;
           // 同一层里也做一点明度抖动，避免整行一条死板的色带
           const segJitter = 0.96 + Math.sin(k * 0.53 + z) * 0.04;
           // 台地边缘参差不齐：越靠后的剖面点抖得越厉害
