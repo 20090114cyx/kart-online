@@ -50,6 +50,10 @@ export class Input {
   private driftPressAt = 0;
   private driftEl: HTMLElement | null = null;
 
+  // 双人同屏时，鼠标右键给 P2 当备用漂移键。鼠标走独立设备通道，
+  // 不受键盘矩阵冲突影响（有些薄膜键盘「方向键 + 右 Shift」就是按不出来）。
+  private mouseDrift2 = false;
+
   constructor() {
     // ?touch=1 可以强制打开触屏控件，方便在桌面浏览器里预览手机布局
     const forceTouch = new URLSearchParams(window.location.search).has('touch');
@@ -63,8 +67,28 @@ export class Input {
     // 手机上切后台 / 来电常常不触发 blur，只发 visibilitychange
     document.addEventListener('visibilitychange', this.onVisibility);
 
+    // P2 的鼠标右键漂移：只在双人模式下生效
+    window.addEventListener('pointerdown', this.onPointerDown);
+    window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerUp);
+    window.addEventListener('contextmenu', this.onContextMenu);
+
     this.setupTouch();
   }
+
+  private onPointerDown = (e: PointerEvent): void => {
+    if (!this.twoPlayer || e.button !== 2) return;
+    this.mouseDrift2 = true;
+  };
+
+  private onPointerUp = (e: PointerEvent): void => {
+    if (e.button === 2) this.mouseDrift2 = false;
+  };
+
+  /** 双人模式下右键是 P2 的漂移键，别再弹浏览器右键菜单 */
+  private onContextMenu = (e: MouseEvent): void => {
+    if (this.twoPlayer) e.preventDefault();
+  };
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (
@@ -91,6 +115,7 @@ export class Input {
     this.steer2 = 0;
     this.drift2 = false;
     this.steerTarget2 = 0;
+    this.mouseDrift2 = false;
   };
 
   private onVisibility = (): void => {
@@ -100,6 +125,8 @@ export class Input {
   /** 切换单人 / 本地双人。双人时方向键给 P2，WASD 给 P1。 */
   setTwoPlayer(on: boolean): void {
     this.twoPlayer = on;
+    // 切换模式时鼠标右键状态一律清零，避免上一局的按住状态带进新一局
+    this.mouseDrift2 = false;
     if (!on) {
       this.throttle2 = 0;
       this.brake2 = 0;
@@ -375,7 +402,19 @@ export class Input {
       if (k.has('ArrowDown')) brake2 = 1;
       if (k.has('ArrowLeft')) target2 += 1;
       if (k.has('ArrowRight')) target2 -= 1;
-      if (k.has('ShiftRight') || k.has('Numpad0')) drift2 = true;
+      // 多给几个备用键：右 Shift / 右 Ctrl / 小键盘 0 / 小键盘 . / ? 键。
+      // 老键盘上「方向键 + 右 Shift」经常键位冲突，多一个键就多一条活路。
+      if (
+        k.has('ShiftRight') ||
+        k.has('ControlRight') ||
+        k.has('ContextMenu') ||
+        k.has('Numpad0') ||
+        k.has('NumpadDecimal') ||
+        k.has('Slash')
+      ) {
+        drift2 = true;
+      }
+      if (this.mouseDrift2) drift2 = true;
     }
 
     // ---------------- 手柄：第一个给 P1，第二个给 P2 ----------------

@@ -694,7 +694,7 @@ function updateTrackHint(): void {
   if (pendingMode === 3) {
     modeText = net.inRoom ? '联机：等待房主开始 · Esc 关闭大厅' : '联机：创建房间 / 输入房间码';
   } else if (pendingMode === 2) {
-    modeText = '双人：P1 WASD + 左Shift · P2 方向键 + 右Shift';
+    modeText = '双人：P1 WASD + 左Shift · P2 方向键 + 右Shift（右Ctrl / ? 键 / 鼠标右键也行）';
   } else {
     modeText = '← → 切换 · Enter 开始';
   }
