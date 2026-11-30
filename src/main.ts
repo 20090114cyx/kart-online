@@ -339,6 +339,13 @@ let netSendAcc = 0;
 let hostSnapAcc = 0;
 let netSeq = 0;
 let snapshotTick = 0;
+
+/** 房主快照频率：30 → 40 Hz，远端车动作更连续。 */
+const NET_SNAPSHOT_HZ = 40;
+/** 客机输入上报频率：30 → 60 Hz，房主侧远端车不会一顿一顿。 */
+const NET_INPUT_HZ = 60;
+/** 远端车插值延迟：缓冲越小越跟手，靠外推兜底，70 ms 是抖动与延迟的折中。 */
+const NET_INTERP_DELAY = 0.07;
 /** 本机 ↔ 房间服务器 的往返（ms，平滑后） */
 let serverRtt = 0;
 /** 客机：本机输入 → 房主 → 回到本机 的往返（ms，平滑后） */
@@ -888,6 +895,46 @@ function openOnlineLobby(): void {
   updateLobbyView();
   if (!net.inRoom) {
     setLobbyStatus(net.connected ? '已连接房间服务器' : '创建或加入房间后开始');
+  }
+  void updateLanHint();
+}
+
+/**
+ * 局域网提示：如果页面就开在本机 / 内网服务器上，把「同一 WiFi 让兄弟直接打开」
+ * 的地址显示在大厅里；公网部署时不显示，免得误导。
+ */
+async function updateLanHint(): Promise<void> {
+  const el = document.getElementById('olLan');
+  if (!el) return;
+
+  const host = location.hostname;
+  const isLoopback = host === 'localhost' || host === '127.0.0.1';
+  const isPrivate =
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+  if (!isLoopback && !isPrivate) {
+    el.hidden = true;
+    return;
+  }
+
+  if (isPrivate) {
+    el.hidden = false;
+    el.textContent = `同一 WiFi：让兄弟在浏览器打开 ${location.origin} ，再输入房间码即可（不经过公网）。`;
+    return;
+  }
+
+  // localhost 兄弟打不开，得让服务端告诉我们本机的内网 IP
+  try {
+    const res = await fetch('/lan.json', { cache: 'no-store' });
+    const data = (await res.json()) as { addresses?: string[]; port?: number };
+    const ip = data.addresses?.[0];
+    if (!ip) throw new Error('no lan address');
+    const port = data.port ?? location.port;
+    el.hidden = false;
+    el.textContent = `同一 WiFi：让兄弟打开 http://${ip}:${port} ，再输入房间码即可（不经过公网）。`;
+  } catch {
+    el.hidden = true;
   }
 }
 
@@ -1586,7 +1633,7 @@ function sampleKart(index: number, at: number): NetKartSnapshot | null {
 
   const span = b.at - a.at;
   const t = span > 1e-4 ? Math.max(0, Math.min(1, (at - a.at) / span)) : 1;
-  return {
+  const out: NetKartSnapshot = {
     ...kb,
     x: ka.x + (kb.x - ka.x) * t,
     y: ka.y + (kb.y - ka.y) * t,
@@ -1594,12 +1641,21 @@ function sampleKart(index: number, at: number): NetKartSnapshot | null {
     h: lerpAngle(ka.h, kb.h, t),
     speed: ka.speed + (kb.speed - ka.speed) * t,
   };
+
+  // 网络抖动把缓冲掏空时（at 超过最后一条快照），沿当前朝向和速度外推一点点，
+  // 而不是让远端车原地冻住再突然跳出去。最多外推 0.15 s，撞墙后会自然停下。
+  if (at > last.at) {
+    const extra = Math.min(0.15, at - last.at);
+    out.x += Math.sin(out.h) * out.speed * extra;
+    out.z += Math.cos(out.h) * out.speed * extra;
+  }
+  return out;
 }
 
 /** 客机：本地车做预测 + 误差回拉；远端车直接套插值快照。 */
 function applyOnlineGuest(dt: number): void {
   if (!lastSnapshot) return;
-  const renderAt = netClock - 0.1;
+  const renderAt = netClock - NET_INTERP_DELAY;
 
   for (let i = 0; i < racers.length; i++) {
     const r = racers[i]!;
@@ -1639,7 +1695,15 @@ function applyOnlineGuest(dt: number): void {
 
 function correctLocal(r: Racer, s: NetKartSnapshot, dt: number): void {
   const k = r.kart;
-  const err = Math.hypot(k.pos.x - s.x, k.pos.z - s.z);
+
+  // 快照是「房主收到我输入之后」的状态，但传回本机时已经过去了约半程 RTT。
+  // 直接拿它对比本地预测会一直把车往回拽（手感像被橡皮筋拉着）；先把权威
+  // 状态沿自身速度外推半程延迟，剩下的误差才是真正的物理分歧。
+  const lag = Math.min(0.18, linkRtt / 2000);
+  const ax = s.x + Math.sin(s.h) * s.speed * lag;
+  const az = s.z + Math.cos(s.h) * s.speed * lag;
+
+  const err = Math.hypot(k.pos.x - ax, k.pos.z - az);
 
   // 误差太大或已经完赛（房主 AI 接管）时直接对齐，别让本地预测跑飞
   if (!Number.isFinite(k.pos.x) || !Number.isFinite(k.pos.z) || err > 6 || r.finished) {
@@ -1649,10 +1713,13 @@ function correctLocal(r: Racer, s: NetKartSnapshot, dt: number): void {
     return;
   }
 
-  const t = 1 - Math.exp(-10 * dt);
-  k.pos.x += (s.x - k.pos.x) * t;
-  k.pos.y += (s.y - k.pos.y) * t;
-  k.pos.z += (s.z - k.pos.z) * t;
+  const t = 1 - Math.exp(-8 * dt);
+  // 0.35 m 以内是正常抖动（半帧速度 / 快照间隔），不纠位置，否则会小幅抖
+  if (err >= 0.35) {
+    k.pos.x += (ax - k.pos.x) * t;
+    k.pos.y += (s.y - k.pos.y) * t;
+    k.pos.z += (az - k.pos.z) * t;
+  }
   k.heading = lerpAngle(k.heading, s.h, t);
   // 速度也向权威值收敛，否则纠偏后本地速度又把车推走，形成来回拉
   const vx = Math.sin(k.heading) * s.speed;
@@ -2222,13 +2289,13 @@ function update(dt: number): void {
 
     if (onlineHost) {
       hostSnapAcc += dt;
-      if (hostSnapAcc >= 1 / 30) {
+      if (hostSnapAcc >= 1 / NET_SNAPSHOT_HZ) {
         hostSnapAcc = 0;
         net.sendState(buildSnapshot());
       }
     } else {
       netSendAcc += dt;
-      if (netSendAcc >= 1 / 30) {
+      if (netSendAcc >= 1 / NET_INPUT_HZ) {
         netSendAcc = 0;
         net.sendInput(
           {

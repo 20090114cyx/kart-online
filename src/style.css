@@ -1902,6 +1902,17 @@ body.touch .mode-btn[data-mode="2"] {
   color: rgba(234, 243, 255, 0.42);
 }
 
+/* 局域网直连提示：比普通小字亮一点，颜色跟主按钮呼应 */
+.ol-lan {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 210, 63, 0.22);
+  border-radius: 8px;
+  background: rgba(255, 210, 63, 0.06);
+  color: rgba(255, 233, 160, 0.82);
+  word-break: break-all;
+}
+
 /* 手机：卡片限高可滚动，输入字号不小于 16px，避免 iOS 聚焦放大 */
 body.touch .ol-card {
   width: min(560px, 94vw);

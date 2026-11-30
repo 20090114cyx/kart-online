@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
+import { networkInterfaces } from 'node:os';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -385,6 +386,13 @@ async function handleHttp(req, res) {
     return;
   }
 
+  // 局域网提示：前端在 localhost 打开时靠它拿到本机内网 IP，拼出给兄弟用的地址
+  if (url.pathname === '/lan.json') {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ addresses: lanAddresses(), port: PORT }));
+    return;
+  }
+
   let filePath = safeJoin(DIST_DIR, url.pathname);
   if (!filePath) {
     res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
@@ -441,7 +449,35 @@ const wss = new WebSocketServer({ server, path: WS_PATH });
 
 server.listen(PORT, HOST, () => {
   log(`服务已启动 http://${HOST}:${PORT}（WebSocket ${WS_PATH}，静态目录 ${DIST_DIR}）`);
+
+  // 局域网开黑：把本机的内网地址直接打出来，兄弟在同一个 WiFi 下用浏览器打开即可，
+  // 不经过公网服务器，延迟通常只有几毫秒。
+  const lan = lanAddresses();
+  if (lan.length > 0) {
+    log('同一 WiFi 下让朋友打开（二选一）：');
+    for (const ip of lan) log(`  http://${ip}:${PORT}`);
+  } else {
+    log('没有检测到内网网卡，局域网直连不可用，仍可使用公网地址。');
+  }
 });
+
+/** 本机所有 IPv4 内网地址（只保留 RFC1918 私网段，跳过回环与虚拟网卡）。 */
+function lanAddresses() {
+  const list = [];
+  const nets = networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] ?? []) {
+      if (net.family !== 'IPv4' || net.internal) continue;
+      const ip = net.address;
+      const isPrivate =
+        ip.startsWith('10.') ||
+        ip.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+      if (isPrivate) list.push(ip);
+    }
+  }
+  return list;
+}
 
 wss.on('connection', (ws) => {
   const session = { id: makePlayerId(), name: '玩家', roomCode: null };

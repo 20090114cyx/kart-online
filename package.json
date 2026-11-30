@@ -9,6 +9,7 @@
     "check": "tsc --noEmit",
     "test": "node scripts/run-all-tests.mjs",
     "server": "node server/room-server.mjs",
+    "lan": "npm run build && node server/room-server.mjs",
     "start": "node server/room-server.mjs"
   },
   "engines": {
