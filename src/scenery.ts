@@ -130,6 +130,45 @@ function tintAlpha(
 }
 
 /**
+ * 地表大尺度明暗：平铺贴图只有一个 43 m 的尺度，几公里宽的沙漠看起来
+ * 就像一张纯色纸。这里按世界坐标叠几个八度的值噪声，烘到地面顶点色上，
+ * 得到一两百米级的深浅沙斑；顶点色只做贴图的乘数，不会盖掉细节。
+ */
+function hash2(ix: number, iz: number): number {
+  let h = Math.imul(ix, 374761393) ^ Math.imul(iz, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function valueNoise2(x: number, z: number): number {
+  const ix = Math.floor(x);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz);
+  const b = hash2(ix + 1, iz);
+  const c = hash2(ix, iz + 1);
+  const d = hash2(ix + 1, iz + 1);
+  return (a + (b - a) * ux) * (1 - uz) + (c + (d - c) * ux) * uz;
+}
+
+/** 返回 0~1 的低频地表色调，基础波长约 210 m。 */
+function groundTone(x: number, z: number): number {
+  let value = 0;
+  let amp = 0.55;
+  let freq = 1 / 210;
+  for (let octave = 0; octave < 3; octave++) {
+    value += valueNoise2(x * freq + octave * 17.3, z * freq - octave * 9.1) * amp;
+    amp *= 0.5;
+    freq *= 2.1;
+  }
+  // 0.55 + 0.275 + 0.1375 = 0.9625，除以它把值域拉回 0~1
+  return value / 0.9625;
+}
+
+/**
  * 程序化地面贴图：底色 + 大块柔光色斑 + 土块碎石 + 细噪点。
  * 平铺后赛道外不再是一张纯色纸；固定种子保证每次加载完全一致。
  */
@@ -636,11 +675,32 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
   // Ground
   // ---------------------------------------------------------------------------
   const groundMap = groundTexture(theme);
-  const groundGeometry = new THREE.PlaneGeometry(4200, 4200);
+  // 96×96 段 = 44 m 一格：对 200 m 级的低频沙斑来说足够密，顶点色插值也够平滑
+  const groundGeometry = new THREE.PlaneGeometry(4200, 4200, 96, 96);
   groundGeometry.rotateX(-Math.PI / 2);
+  {
+    const posAttr = groundGeometry.getAttribute('position');
+    const colors = new Float32Array(posAttr.count * 3);
+    const tone = new THREE.Color();
+    for (let v = 0; v < posAttr.count; v++) {
+      const x = posAttr.getX(v);
+      const z = posAttr.getZ(v);
+      const n = groundTone(x, z);
+      // 0.87~1.10 的明度起伏：能看出沙丘 / 砾石带的深浅，又不至于花成迷彩
+      const lit = 0.87 + n * 0.23;
+      // 再取一个低频噪声做冷暖微差，大块区域之间不会像同一罐漆喷出来的
+      const warm = groundTone(x + 733.1, z - 417.7);
+      tone.setRGB(lit * (0.985 + warm * 0.03), lit, lit * (1.015 - warm * 0.03));
+      colors[v * 3] = tone.r;
+      colors[v * 3 + 1] = tone.g;
+      colors[v * 3 + 2] = tone.b;
+    }
+    groundGeometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  }
   const groundMaterial = new THREE.MeshStandardMaterial({
     map: groundMap,
     color: 0xffffff,
+    vertexColors: true,
     roughness: 1,
     metalness: 0,
   });
