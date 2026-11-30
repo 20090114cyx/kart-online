@@ -363,8 +363,8 @@ function createRidgeRing(
     const uphillX = -Math.sin(a) * dir;
     const uphillZ = Math.cos(a) * dir;
     const facing = uphillX * sunX + uphillZ * sunZ;
-    const steep = Math.min(1, Math.abs(dh) * 20);
-    rawShade.push(1 + 0.18 * facing * steep);
+    const steep = Math.min(1, Math.abs(dh) * 14);
+    rawShade.push(1 + 0.3 * facing * steep);
   }
   // 5 点平滑：否则每一列都是一条竖条纹，像挂了帘子
   const shade: number[] = [];
@@ -376,31 +376,51 @@ function createRidgeRing(
 
   const positions: number[] = [];
   const colors: number[] = [];
+  // 山体给几行顶点，才能做出「岩层横纹 + 沿坡冲沟」，而不是一整面平墙。
+  const rows = 5;
   for (let i = 0; i <= segments; i++) {
     const a = (i / segments) * Math.PI * 2;
-    const x = Math.cos(a) * radius;
-    const z = Math.sin(a) * radius;
-    const t = heights[i]!;
+    // 山脊轮廓再叠一层整数倍频的锯齿，破掉「一圈规则圆锥」的剪影；
+    // 频率取整数倍，i=segments 与 i=0 的接缝才对得上。
+    const jag = 0.14 * Math.sin(a * 41 + seed * 0.001) + 0.08 * Math.sin(a * 97 + 2.3);
+    const baseT = heights[i]!;
+    const t = Math.max(0, Math.min(1, baseT * (1 + jag)));
     const h = minHeight + t * (maxHeight - minHeight);
     const k = shade[i]!;
-    // 山脚被雾压住，明暗只作用在山体上半部分
-    const kFoot = 1 + (k - 1) * 0.3;
-    // 下沿（山脚）与上沿（脊线）各一个顶点
-    positions.push(x, bottom, z);
-    colors.push(footColor.r * kFoot, footColor.g * kFoot, footColor.b * kFoot);
-    positions.push(x, h, z);
-    color.copy(footColor).lerp(peakColor, 0.5 + t * 0.5);
-    colors.push(color.r * k, color.g * k, color.b * k);
+    for (let r = 0; r <= rows; r++) {
+      const v = r / rows;
+      const y = bottom + (h - bottom) * v;
+      // 越往上越向圆心收一点：远看有「山体往里收」的坡度，不是一堵墙
+      const lean = radius * (0.012 * v + 0.006 * Math.sin(a * 29 + v * 7));
+      const rr = radius - lean;
+      const x = Math.cos(a) * rr;
+      const z = Math.sin(a) * rr;
+      const yn = Math.max(0, Math.min(1, y / Math.max(h, 1)));
+      // 明暗只作用在山体上半部分，山脚交给雾
+      const kFoot = 1 + (k - 1) * (0.3 + 0.7 * v);
+      // 岩层横纹 + 冲沟：幅度小，远看是把平涂墙面打碎，不是画条纹
+      const strata = 1 + 0.055 * Math.sin(yn * 7.0 + a * 2.1);
+      const gully = 1 + 0.065 * Math.sin(a * 23 + yn * 2.4 + 0.7);
+      // 低频色差：让山脉不同段有自己的冷暖，不像一整块同色板
+      const tint = 1 + 0.04 * Math.sin(a * 3.7 + 1.2);
+      const shadeV = kFoot * strata * gully * tint;
+      positions.push(x, y, z);
+      color.copy(footColor).lerp(peakColor, (0.5 + t * 0.5) * v);
+      colors.push(color.r * shadeV, color.g * shadeV, color.b * shadeV);
+    }
   }
 
   const indices: number[] = [];
+  const stride = rows + 1;
   for (let i = 0; i < segments; i++) {
-    const a0 = i * 2;
-    const a1 = a0 + 1;
-    const b0 = a0 + 2;
-    const b1 = a0 + 3;
-    // 绕序朝圆心，从赛道上看到的是内表面
-    indices.push(a0, b0, a1, b0, b1, a1);
+    for (let r = 0; r < rows; r++) {
+      const a0 = i * stride + r;
+      const a1 = a0 + 1;
+      const b0 = a0 + stride;
+      const b1 = b0 + 1;
+      // 绕序朝圆心，从赛道上看到的是内表面
+      indices.push(a0, b0, a1, b0, b1, a1);
+    }
   }
 
   const geometry = new THREE.BufferGeometry();
