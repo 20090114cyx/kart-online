@@ -847,6 +847,8 @@ function openTrackMenu(): void {
   if (onlineMode || net.inRoom) leaveRoom();
   closeOnlineLobby();
   raceState = 'menu';
+  // 立刻收掉引擎 / 胎噪 / 风噪，不等下一帧的主循环
+  audio.silence();
   document.body.classList.add('menu');
   document.body.classList.remove('finished');
   document.body.classList.remove('duo');
@@ -1843,6 +1845,7 @@ function update(dt: number): void {
       document.body.classList.add('portrait');
     }
     input.releaseTouch();
+    audio.silence();
     return;
   }
   document.body.classList.remove('portrait');
@@ -1855,6 +1858,8 @@ function update(dt: number): void {
   // 选图时只渲染静态背景（选图层自带模糊遮罩），比赛逻辑完全冻结
   if (raceState === 'menu') {
     if (hudNetEl && !hudNetEl.hidden) hudNetEl.hidden = true;
+    // 菜单里不再调用 audio.update，循环音必须显式淡出
+    audio.silence();
     postfx.render(scene, cam1.camera, { boost: 0, flash: 0, speed: 0 }, dt);
     updateDynamicResolution(dt);
     return;

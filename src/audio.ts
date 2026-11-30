@@ -421,6 +421,21 @@ export class GameAudio {
     this.lastBoost = s.boostTimer;
   }
 
+  /**
+   * 离开比赛（回到菜单 / 选图）时整车声音淡出。
+   * 菜单里主循环会提前 return，不再调用 update()，循环音的增益会一直停在
+   * 上一帧的值——必须显式收回去，否则引擎声会一直在选图界面里响。
+   */
+  silence(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    this.engineGain?.gain.setTargetAtTime(0, t, 0.1);
+    this.screechGain?.gain.setTargetAtTime(0, t, 0.08);
+    this.windGain?.gain.setTargetAtTime(0, t, 0.12);
+    this.lastBoost = 0;
+  }
+
   toggleMute(): boolean {
     this.muted = !this.muted;
     if (this.master && this.ctx) {
