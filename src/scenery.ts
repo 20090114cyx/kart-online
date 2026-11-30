@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { Track } from './track';
 import type { TrackTheme } from './trackDefs';
+import { buildVegScatter } from './vegScatter';
 
 export interface Scenery {
   group: THREE.Group;
@@ -627,6 +628,9 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
   const scale = new THREE.Vector3();
   const upAxis = new THREE.Vector3(0, 1, 0);
   const candidate = new THREE.Vector3();
+  // 程序化树 / 碎石继续生成，作为 GLB 加载失败时的兜底；
+  // GLB 到位后由 vegScatter 回调统一隐藏。
+  const fallbackMeshes: THREE.Mesh[] = [];
 
   const placeCount = theme.treeCount;
   const spots: Array<{ x: number; z: number; s: number; r: number }> = [];
@@ -735,6 +739,7 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       trunks,
       ...canopies,
     );
+    fallbackMeshes.push(trunks, ...canopies);
   } else {
     // 沙漠：仙人掌（棱纹柱身 + 圆顶 + 随机手臂）+ 巨石。
     const bodyGeometry = cactusGeometry();
@@ -899,6 +904,8 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
     scene.add(rocks);
     group.add(rocks);
     disposables.push(rockGeometry, rockMaterial, rocks);
+    // 只把巨石记作兜底；仙人掌、台地、山脊仍由程序化内容负责
+    fallbackMeshes.push(rocks);
 
     // 远处台地：用被压扁的巨石做地平线轮廓
     // 台地不再用 InstancedMesh：每块要烘焙「竖向渐变 + 朝向明暗」的顶点色，
@@ -1005,6 +1012,18 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
   }
 
   // ---------------------------------------------------------------------------
+  // Blender 植被 / 碎石（异步；失败时保留上面的程序化兜底）
+  // ---------------------------------------------------------------------------
+  const scatter = buildVegScatter(track, theme, () => {
+    for (const mesh of fallbackMeshes) {
+      mesh.visible = false;
+      mesh.removeFromParent();
+    }
+  });
+  scene.add(scatter.group);
+  group.add(scatter.group);
+
+  // ---------------------------------------------------------------------------
   // Distant ridges (horizon depth)
   // ---------------------------------------------------------------------------
   // 两圈远景山脊：让地平线有层次，而不是「地面直接切进雾里」。
@@ -1083,6 +1102,10 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
     scene.remove(sun);
     scene.remove(sun.target);
     scene.remove(hemisphere);
+
+    scatter.dispose();
+    scene.remove(scatter.group);
+    group.remove(scatter.group);
 
     sun.shadow.map?.dispose();
 
