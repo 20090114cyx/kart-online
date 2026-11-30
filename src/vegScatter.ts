@@ -53,6 +53,33 @@ const ROADSIDE_BOULDER_COUNT = 84;
 /** 新巨石模型的标称水平半径（米），用来把旧的十二面体缩放换算过来。 */
 const BOULDER_RADIUS = 1.6;
 
+/**
+ * 沙漠远景填充：buildDesert 的细节只铺到路肩外 27 m 左右，再往外就是整片光板沙地。
+ * 下面这组常量只在 scenery === 'desert' 的填充 pass 里用，方便单独调密度。
+ */
+/** 到主路中心线的横向带（米）：从 18 m 起，避开已有灌木的 3~16 m 路肩带。 */
+const DESERT_FILL_INNER = 18;
+const DESERT_FILL_OUTER = 150;
+/** 灌木 / 碎石堆 / 巨石数量（远景远多于近景，否则密度不够看起来仍是光板）。 */
+const DESERT_FILL_BUSH_COUNT = 260;
+const DESERT_FILL_PEBBLE_COUNT = 160;
+const DESERT_FILL_BOULDER_COUNT = 70;
+/** 相对 GLB 原尺寸的缩放区间。 */
+const DESERT_FILL_BUSH_SCALE: readonly [number, number] = [0.6, 1.4];
+const DESERT_FILL_PEBBLE_SCALE: readonly [number, number] = [0.7, 1.6];
+const DESERT_FILL_BOULDER_SCALE: readonly [number, number] = [1.0, 3.2];
+/** 碎石成堆：每堆颗数与堆内间距（米），模拟戈壁上的碎石带。 */
+const DESERT_FILL_PEBBLE_CLUSTER: readonly [number, number] = [1, 3];
+const DESERT_FILL_PEBBLE_GAP: readonly [number, number] = [0.5, 1.5];
+/** 避让：隧道山体半径、支路口余量、巨石到路肩的额外净距。 */
+const DESERT_FILL_TUNNEL_CLEARANCE = 34;
+const DESERT_FILL_BRANCH_MARGIN = 8;
+const DESERT_FILL_BOULDER_EDGE_GAP = 6;
+/** 灌木 / 碎石到路面边缘的最小净距（叠在自身半径之上）。 */
+const DESERT_FILL_ROAD_GAP = 2.5;
+/** 单个实例的采样重试上限：被弯道 / 支路 / 隧道连续判废时放弃这一株。 */
+const DESERT_FILL_ATTEMPTS = 80;
+
 /** 固定种子的 PRNG（mulberry32），保证每次加载摆位完全一致。 */
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -63,6 +90,11 @@ function mulberry32(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/** 在 [min, max] 区间里取随机值，配合上面的常量成对调整。 */
+function randRange(rand: () => number, range: readonly [number, number]): number {
+  return range[0]! + rand() * (range[1]! - range[0]!);
 }
 
 /**
@@ -367,6 +399,20 @@ function buildForest(
   }
 }
 
+/**
+ * 到最近一条路（主路 + 支路）路面边缘的净距：主路和支路半宽不同，
+ * 所以按每条路自己的半宽逐点算，不能直接用 track.halfWidth。
+ */
+function roadEdgeClearance(track: Track, x: number, z: number): number {
+  let best = Infinity;
+  for (const path of track.paths) {
+    const i = path.nearestIndex(x, z);
+    const p = path.points[i]!;
+    best = Math.min(best, Math.hypot(x - p.x, z - p.z) - path.halfWidthAt(i));
+  }
+  return best;
+}
+
 function buildDesert(
   group: THREE.Group,
   meshes: THREE.InstancedMesh[],
@@ -384,17 +430,6 @@ function buildDesert(
   const matrix = new THREE.Matrix4();
   const upAxis = new THREE.Vector3(0, 1, 0);
 
-  // 到最近一条路的路面边缘的净距：主路和三条支路半宽不同
-  const roadEdgeClearance = (x: number, z: number): number => {
-    let best = Infinity;
-    for (const path of track.paths) {
-      const i = path.nearestIndex(x, z);
-      const p = path.points[i]!;
-      best = Math.min(best, Math.hypot(x - p.x, z - p.z) - path.halfWidthAt(i));
-    }
-    return best;
-  };
-
   const rockCount = Math.max(20, Math.round(theme.treeCount * 0.45));
   const chunks: Array<Map<string, InstanceSpec[]>> = boulders.map(() => new Map());
   const spots: BoulderSpot[] = [];
@@ -410,7 +445,7 @@ function buildDesert(
       const sy = hs * (0.55 + rand() * 0.4);
       const rockRadius = BOULDER_RADIUS * hs;
       // 按自身半径 + 路肩余量避让，石头边缘不会压到路面
-      if (roadEdgeClearance(x, z) < rockRadius + 3.0) continue;
+      if (roadEdgeClearance(track, x, z) < rockRadius + 3.0) continue;
       if (track.distanceToTunnel(x, z) < 30) continue;
 
       quaternion.setFromAxisAngle(upAxis, rand() * Math.PI * 2);
@@ -439,7 +474,7 @@ function buildDesert(
       const z = p.z + tan.x * side * off;
       const s = 1.3 + sideRand() * 2.8;
       const hs = s / BOULDER_RADIUS;
-      if (roadEdgeClearance(x, z) < s + 1.2) continue;
+      if (roadEdgeClearance(track, x, z) < s + 1.2) continue;
       if (track.distanceToTunnel(x, z) < 26) continue;
       // 支路出口不能摆石头，否则会堵住岔路
       if (track.isNearBranch(x, z, 8)) continue;
@@ -463,7 +498,7 @@ function buildDesert(
 
   // 碎石堆：贴着离路较近的巨石摆，保持在路外 4~20 m
   const pebbleRand = mulberry32(0x2d9f43);
-  const bases = spots.filter((spot) => roadEdgeClearance(spot.x, spot.z) <= 18);
+  const bases = spots.filter((spot) => roadEdgeClearance(track, spot.x, spot.z) <= 18);
   const specs: InstanceSpec[] = [];
 
   for (let i = 0; i < PEBBLE_COUNT; i++) {
@@ -487,7 +522,7 @@ function buildDesert(
         z = p.z + tan.x * side * off;
       }
 
-      const clearance = roadEdgeClearance(x, z);
+      const clearance = roadEdgeClearance(track, x, z);
       if (clearance < 4 || clearance > 20) continue;
       if (track.distanceToTunnel(x, z) < 30) continue;
 
@@ -505,7 +540,134 @@ function buildDesert(
 }
 
 /**
- * 按主题摆 Blender 松树 / 灌木 / 巨石 / 碎石。
+ * 沙漠远景填充：buildDesert 把细节都堆在路肩附近（5~27 m），再远只剩 20 块随机巨石，
+ * 于是起跑直道两侧到天边是一整片纯色沙地。这里在 18~150 m 的带里补三层：
+ * 灌木给地表一点起伏，碎石带把大片沙地切碎，巨石提供远处剪影。
+ * 全部按格子分块，远景块才能被视锥裁掉。
+ */
+function buildDesertFill(
+  group: THREE.Group,
+  meshes: THREE.InstancedMesh[],
+  track: Track,
+  boulders: VegAsset[],
+  pebbles: VegAsset | null,
+  bushes: VegAsset[] | null,
+): void {
+  const rand = mulberry32(0x8e3b57);
+  const main = track.main;
+  const n = main.count;
+
+  const quaternion = new THREE.Quaternion();
+  const position = new THREE.Vector3();
+  const scale = new THREE.Vector3();
+  const matrix = new THREE.Matrix4();
+  const upAxis = new THREE.Vector3(0, 1, 0);
+
+  /**
+   * 取一个落在主路两侧远带的候选点。做法和 buildForest 的灌木一致：
+   * 随机取采样点 + 法线偏移，再用真实最近距离复核——弯道内侧的法线会互相穿插，
+   * 只按偏移公式取点会堆到路面上。支路和隧道附近也在这里一并剔掉。
+   * radius / edgeGap 用来保证物体边缘离路面足够远（大石头不能只按中心点避让）。
+   */
+  const pickFar = (radius: number, edgeGap: number): { x: number; z: number } | null => {
+    const index = Math.floor(rand() * n);
+    const p = main.points[index]!;
+    const tan = main.tangents[index]!;
+    const side = rand() < 0.5 ? -1 : 1;
+    const off = DESERT_FILL_INNER + rand() * (DESERT_FILL_OUTER - DESERT_FILL_INNER);
+    const x = p.x - tan.z * side * off;
+    const z = p.z + tan.x * side * off;
+
+    if (track.distanceToTunnel(x, z) < DESERT_FILL_TUNNEL_CLEARANCE) return null;
+    // 支路口附近不摆东西，否则会像把岔路堵住
+    if (track.isNearBranch(x, z, DESERT_FILL_BRANCH_MARGIN)) return null;
+    // 到任意一条路的真实最近距离：内侧可能已经压到别的路段，外侧也可能飞出带外
+    const d = track.distanceToCenterline(x, z);
+    if (d < DESERT_FILL_INNER || d > DESERT_FILL_OUTER) return null;
+    if (roadEdgeClearance(track, x, z) < radius + edgeGap) return null;
+    return { x, z };
+  };
+
+  // 灌木：远景最密的一层。明度抖动和 buildDesert 一样只做接近白色的乘法，
+  // 免得远处出现一块块比沙地更亮的色斑。
+  if (bushes && bushes.length > 0) {
+    const bushChunks: Array<Map<string, InstanceSpec[]>> = bushes.map(() => new Map());
+    for (let i = 0; i < DESERT_FILL_BUSH_COUNT; i++) {
+      for (let attempt = 0; attempt < DESERT_FILL_ATTEMPTS; attempt++) {
+        const s = randRange(rand, DESERT_FILL_BUSH_SCALE);
+        const spot = pickFar(s, DESERT_FILL_ROAD_GAP);
+        if (!spot) continue;
+
+        quaternion.setFromAxisAngle(upAxis, rand() * Math.PI * 2);
+        scale.set(s, s, s);
+        position.set(spot.x, 0, spot.z);
+        matrix.compose(position, quaternion, scale);
+        pushChunk(bushChunks[i % bushes.length]!, matrix, 0.88 + rand() * 0.2);
+        break;
+      }
+    }
+    for (let v = 0; v < bushes.length; v++) {
+      buildChunkMeshes(group, meshes, bushes[v]!, BUSH_NAMES[v], bushChunks[v]!);
+    }
+  }
+
+  // 碎石堆：先定堆心，再在 0.5~1.5 m 内撒 1~3 颗。堆心按「最大碎石 + 最大间距」
+  // 留净距，整堆一起满足路肩避让，不用逐颗再算一遍。
+  if (pebbles) {
+    const pebbleChunks = new Map<string, InstanceSpec[]>();
+    const clusterRadius =
+      Math.max(DESERT_FILL_PEBBLE_SCALE[0]!, DESERT_FILL_PEBBLE_SCALE[1]!) +
+      DESERT_FILL_PEBBLE_GAP[1]!;
+
+    for (let i = 0; i < DESERT_FILL_PEBBLE_COUNT; i++) {
+      for (let attempt = 0; attempt < DESERT_FILL_ATTEMPTS; attempt++) {
+        const spot = pickFar(clusterRadius, DESERT_FILL_ROAD_GAP);
+        if (!spot) continue;
+
+        const count = Math.round(randRange(rand, DESERT_FILL_PEBBLE_CLUSTER));
+        for (let k = 0; k < count; k++) {
+          const angle = rand() * Math.PI * 2;
+          const r = randRange(rand, DESERT_FILL_PEBBLE_GAP);
+          const s = randRange(rand, DESERT_FILL_PEBBLE_SCALE);
+          quaternion.setFromAxisAngle(upAxis, rand() * Math.PI * 2);
+          scale.set(s, s, s);
+          position.set(spot.x + Math.cos(angle) * r, 0, spot.z + Math.sin(angle) * r);
+          matrix.compose(position, quaternion, scale);
+          pushChunk(pebbleChunks, matrix, 0.88 + rand() * 0.2);
+        }
+        break;
+      }
+    }
+
+    buildChunkMeshes(group, meshes, pebbles, PEBBLES_NAME, pebbleChunks);
+  }
+
+  // 巨石：远景里唯一的立体剪影，比灌木退得更远（边缘离路肩 6 m），
+  // 隧道 34 m 内不放，免得从山体里长出来。
+  const boulderChunks: Array<Map<string, InstanceSpec[]>> = boulders.map(() => new Map());
+  for (let i = 0; i < DESERT_FILL_BOULDER_COUNT; i++) {
+    for (let attempt = 0; attempt < DESERT_FILL_ATTEMPTS; attempt++) {
+      const s = randRange(rand, DESERT_FILL_BOULDER_SCALE);
+      // s 是模型缩放，占地半径要把标称半径乘回去
+      const radius = BOULDER_RADIUS * s;
+      const spot = pickFar(radius, DESERT_FILL_BOULDER_EDGE_GAP);
+      if (!spot) continue;
+
+      const sy = s * (0.55 + rand() * 0.4);
+      quaternion.setFromAxisAngle(upAxis, rand() * Math.PI * 2);
+      scale.set(s, sy, s);
+      position.set(spot.x, 0, spot.z);
+      matrix.compose(position, quaternion, scale);
+      pushChunk(boulderChunks[i % boulders.length]!, matrix, 0.9 + rand() * 0.18);
+      break;
+    }
+  }
+  for (let v = 0; v < boulders.length; v++) {
+    buildChunkMeshes(group, meshes, boulders[v]!, BOULDER_NAMES[v], boulderChunks[v]!);
+  }
+}
+
+/**
  * 同步返回空 group，GLB 到达并摆好后才往 group 里加 InstancedMesh，
  * 然后回调 onReady() 让 scenery 隐藏程序化兜底。
  * 加载失败时保持空 group、不回调，旧的程序化资产继续兜底。
@@ -525,13 +687,18 @@ export function buildVegScatter(
   void Promise.all([
     loadAssetSet(forest ? 'veg' : 'boulders', forest ? PINE_NAMES : BOULDER_NAMES),
     loadAssetSet(forest ? 'veg' : 'boulders', forest ? BUSH_NAMES : [PEBBLES_NAME]),
-  ]).then(([main, extras]) => {
+    // 第三项给沙漠远景补灌木用；森林本来就加载 veg/bush_*，缓存键相同会直接复用
+    loadAssetSet('veg', BUSH_NAMES),
+  ]).then(([main, extras, bushAssets]) => {
     if (disposed || !main) return;
 
     if (forest) {
       buildForest(group, meshes, track, theme, main, extras);
     } else {
-      buildDesert(group, meshes, track, theme, main, extras ? extras[0]! : null);
+      const pebbleAssets = extras ? extras[0]! : null;
+      buildDesert(group, meshes, track, theme, main, pebbleAssets);
+      // 远景填充放在近景之后：路肩巨石已经占好位，远带只负责把空沙地补满
+      buildDesertFill(group, meshes, track, main, pebbleAssets, bushAssets);
     }
 
     // 主资产已经就位，可以撤掉程序化树 / 碎石了（附加资产缺失不影响兜底切换）

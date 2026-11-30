@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { Track } from './track';
 import type { TrackTheme } from './trackDefs';
 import { buildVegScatter } from './vegScatter';
@@ -314,7 +315,10 @@ function firGeometry(tiers: number, radius: number, height: number, segments: nu
 
 /** 仙人掌柱体：在圆柱侧面按角度叠加余弦棱纹，做出纵向肉质感。 */
 function cactusGeometry(): THREE.CylinderGeometry {
-  const geometry = new THREE.CylinderGeometry(0.46, 0.66, 5.2, 9, 3);
+  // 棱纹要够深才挡得住阳光：原来 0.09 的起伏在几十米外就被光照抹平，
+  // 远远看去只是几根绿色水管。
+  const ribs = 12;
+  const geometry = new THREE.CylinderGeometry(0.44, 0.62, 5.2, ribs, 4);
   const pos = geometry.attributes.position;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
@@ -322,13 +326,66 @@ function cactusGeometry(): THREE.CylinderGeometry {
     const r = Math.hypot(x, z);
     if (r < 1e-4) continue; // 顶 / 底圆心不参与棱纹
     const angle = Math.atan2(z, x);
-    const k = 1 + 0.09 * Math.cos(angle * 9);
+    const k = 1 + 0.13 * Math.cos(angle * ribs);
     pos.setX(i, Math.cos(angle) * r * k);
     pos.setZ(i, Math.sin(angle) * r * k);
   }
   pos.needsUpdate = true;
   geometry.computeVertexNormals();
   return geometry;
+}
+
+/**
+ * 仙人掌手臂：先横着伸出去，再向上折。
+ * 单根斜圆柱看着像插在柱身上的棍子；折一次才有巨柱仙人掌的轮廓。
+ * 几何体原点在贴住柱身的截面中心，局部 +X 指向外侧。
+ */
+function cactusArmGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const up = new THREE.Vector3(0, 1, 0);
+
+  // 从 from 到 to 的一段锥柱；圆柱默认沿 +Y，这里旋到实际方向再平移到中点
+  const segment = (
+    radiusBottom: number,
+    radiusTop: number,
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+  ): THREE.BufferGeometry => {
+    const dir = to.clone().sub(from);
+    const length = dir.length();
+    const geometry = new THREE.CylinderGeometry(radiusTop, radiusBottom, length, 7, 1);
+    const quat = new THREE.Quaternion().setFromUnitVectors(up, dir.clone().normalize());
+    geometry.applyQuaternion(quat);
+    geometry.translate(
+      from.x + dir.x * 0.5,
+      from.y + dir.y * 0.5,
+      from.z + dir.z * 0.5,
+    );
+    return geometry;
+  };
+
+  const origin = new THREE.Vector3(0, 0, 0);
+  const elbow = new THREE.Vector3(0.56, 0.2, 0);
+  const tip = new THREE.Vector3(0.66, 1.62, 0);
+  parts.push(segment(0.2, 0.16, origin, elbow));
+  parts.push(segment(0.16, 0.13, elbow, tip));
+  // 拐点补个球：两段圆柱直接相接，接缝处会露出一个 V 形暗口
+  const joint = new THREE.SphereGeometry(0.165, 7, 5);
+  joint.translate(elbow.x, elbow.y, elbow.z);
+  parts.push(joint);
+  // 手臂顶端封个圆头，不然截面上会露一个六边形的平口
+  const cap = new THREE.SphereGeometry(0.14, 7, 5);
+  cap.scale(1, 0.75, 1);
+  cap.translate(tip.x, tip.y, tip.z);
+  parts.push(cap);
+
+  const merged = mergeGeometries(parts, false);
+  for (const part of parts) part.dispose();
+  if (!merged) {
+    // 合并失败也不能让整片仙人掌消失：退化成单段手臂
+    return segment(0.18, 0.14, origin, tip);
+  }
+  return merged;
 }
 
 /**
@@ -864,7 +921,6 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
     const armMatrices: THREE.Matrix4[] = [];
     const armColors: THREE.Color[] = [];
     const color = new THREE.Color();
-    const armEuler = new THREE.Euler();
 
     for (let i = 0; i < spots.length; i++) {
       const s = spots[i]!;
@@ -879,21 +935,22 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       position.set(s.x, 5.2 * s.s, s.z);
       matrix.compose(position, quaternion, scale);
       tops.setMatrixAt(i, matrix);
-      tops.setColorAt(i, color.set(theme.canopyColor).offsetHSL(0, 0, (random() - 0.5) * 0.16));
+      // 圆顶用柱身同色，只略微提亮：换成另一套绿色会像戴了顶帽子
+      tops.setColorAt(i, color.set(theme.trunkColor).offsetHSL(0, 0, 0.02 + (random() - 0.5) * 0.12));
 
-      // 约 55% 的仙人掌长一根手臂：绕 z 倾斜 55°~70°，再绕 y 随机转向。
-      if (random() < 0.55) {
+      // 手臂：约 65% 的仙人掌长一根，其中近一半再长第二根。
+      // 两根错开高度与朝向，远看才不会像一排同样的衣架。
+      const armCount = random() < 0.65 ? (random() < 0.45 ? 2 : 1) : 0;
+      for (let a = 0; a < armCount; a++) {
         const yaw = random() * Math.PI * 2;
-        const tilt = THREE.MathUtils.degToRad(55 + random() * 15);
-        armEuler.set(0, yaw, tilt, 'YXZ');
-        quaternion.setFromEuler(armEuler);
-        const dx = -Math.sin(tilt) * Math.cos(yaw);
-        const dy = Math.cos(tilt);
-        const dz = Math.sin(tilt) * Math.sin(yaw);
+        const attachY = (2.0 + random() * 1.2) * s.s;
+        // 根部埋进柱身一点：柱身半径 0.44~0.62，手臂从这里横着长出去
+        const radial = (0.5 + random() * 0.1) * s.s;
+        quaternion.setFromAxisAngle(upAxis, yaw);
         position.set(
-          s.x + dx * 0.55 * s.s,
-          (2.9 + dy * 0.55) * s.s,
-          s.z + dz * 0.55 * s.s,
+          s.x + Math.cos(yaw) * radial,
+          attachY,
+          s.z - Math.sin(yaw) * radial,
         );
         scale.set(s.s, s.s, s.s);
         const armMatrix = new THREE.Matrix4();
@@ -904,7 +961,7 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
       }
     }
 
-    const armGeometry = new THREE.CylinderGeometry(0.15, 0.19, 1.5, 6);
+    const armGeometry = cactusArmGeometry();
     const armMaterial = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.9,
