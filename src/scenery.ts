@@ -314,14 +314,16 @@ function createRidgeRing(
   peakBlend: number,
 ): THREE.BufferGeometry {
   const rand = mulberry32(seed);
-  const segments = 240;
+  // 环是整场最显眼的背景，顶点密度要够：288 段 × 23 行 ≈ 6.6k 顶点，
+  // 静态、无光照、无阴影，这点开销换来的是能画得出来的岩层与冲沟。
+  const segments = 288;
   // 沿圆周撒一圈锥形山峰，半宽略大于间距，相邻山峰会自然叠成山脊
   const peaks: Array<{ a: number; w: number; h: number }> = [];
-  const peakCount = 24 + Math.floor(rand() * 8);
+  const peakCount = 32 + Math.floor(rand() * 16);
   for (let i = 0; i < peakCount; i++) {
     peaks.push({
       a: (i / peakCount) * Math.PI * 2 + (rand() - 0.5) * 0.14,
-      w: 0.09 + rand() * 0.13,
+      w: 0.07 + rand() * 0.10,
       h: 0.3 + rand() * 0.7,
     });
   }
@@ -335,8 +337,9 @@ function createRidgeRing(
       if (d > Math.PI) d = Math.PI * 2 - d;
       const q = 1 - d / pk.w;
       if (q <= 0) continue;
-      // 锥形剖面取最大：峰顶是尖的，两峰之间落成 V 形谷
-      const v = pk.h * Math.pow(q, 1.3);
+      // 锥形剖面取最大：峰顶是尖的，两峰之间落成 V 形谷。
+      // 指数大于 1 让肩部收得更快，峰与峰之间才有真正的垭口，而不是一串圆包。
+      const v = pk.h * Math.pow(q, 1.7);
       if (v > t) t = v;
     }
     heights.push(Math.min(1, t));
@@ -377,8 +380,9 @@ function createRidgeRing(
 
   const positions: number[] = [];
   const colors: number[] = [];
-  // 山体给几行顶点，才能做出「岩层横纹 + 沿坡冲沟」，而不是一整面平墙。
-  const rows = 5;
+  // 山体给多行顶点，才能做出「岩层横纹 + 沿坡冲沟」，而不是一整面平墙。
+  // 行数太少时 strata 的相位在顶点之间被插值抹平，最后只剩一条大渐变。
+  const rows = 22;
   for (let i = 0; i <= segments; i++) {
     const a = (i / segments) * Math.PI * 2;
     // 山脊轮廓再叠一层整数倍频的锯齿，破掉「一圈规则圆锥」的剪影；
@@ -399,15 +403,24 @@ function createRidgeRing(
       const yn = Math.max(0, Math.min(1, y / Math.max(h, 1)));
       // 明暗只作用在山体上半部分，山脚交给雾
       const kFoot = 1 + (k - 1) * (0.3 + 0.7 * v);
-      // 岩层横纹 + 冲沟：幅度小，远看是把平涂墙面打碎，不是画条纹
-      const strata = 1 + 0.055 * Math.sin(yn * 7.0 + a * 2.1);
-      const gully = 1 + 0.065 * Math.sin(a * 23 + yn * 2.4 + 0.7);
+      // 岩层横纹：两组频率叠出厚薄不一的层理。最细一组按行数控制，
+      // 超过顶点采样率就会走样成噪点，所以大概 10 个周期封顶。
+      const bandA = Math.sin(yn * 19.0 + a * 1.7 + 0.6);
+      const bandB = Math.sin(yn * 9.0 + a * 0.9 + 2.1);
+      const strata = 1 + 0.030 * bandA + 0.045 * bandB;
+      // 冲沟：按角度撒竖纹，越靠近山脊越收窄；整数倍频保证接缝对得上
+      const gullyDepth = 0.055 * (1 - v * 0.55);
+      const gully = 1 + gullyDepth * (0.7 * Math.sin(a * 47 + 0.4) + 0.3 * Math.sin(a * 29 + 2.2));
       // 低频色差：让山脉不同段有自己的冷暖，不像一整块同色板
       const tint = 1 + 0.04 * Math.sin(a * 3.7 + 1.2);
       const shadeV = kFoot * strata * gully * tint;
       positions.push(x, y, z);
       color.copy(footColor).lerp(peakColor, (0.5 + t * 0.5) * v);
-      colors.push(color.r * shadeV, color.g * shadeV, color.b * shadeV);
+      color.multiplyScalar(shadeV);
+      // 山脚空气最厚：把下半截整体往雾色拉。否则远山会像一堵插在地平线上的
+      // 暗墙，地平线上出现一条比天空和沙漠都脏的灰带。
+      color.lerp(fogColor, Math.pow(1 - v, 2.0) * 0.9);
+      colors.push(color.r, color.g, color.b);
     }
   }
 
@@ -931,9 +944,9 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
     // 远处台地：用被压扁的巨石做地平线轮廓
     // 台地不再用 InstancedMesh：每块要烘焙「竖向渐变 + 朝向明暗」的顶点色，
     // 而实例共享同一份几何体，做不到逐块变化。只有 10 块，各一份几何体开销可忽略。
-    // 10 条侧边 + 3 段高度：侧边多一些，朝向明暗才有层次；
-    // 高度分段用来烘岩层横纹，否则上下两圈顶点只能插值出一条平滑渐变。
-    const mesaGeometry = new THREE.CylinderGeometry(1, 1.15, 1, 10, 3);
+    // 12 条侧边 + 14 段高度：高度分段是为了让岩层横纹能在顶点色里真的画出来，
+    // 只有两三行顶点时，逐顶点色会被插值抹成一条平滑渐变。
+    const mesaGeometry = new THREE.CylinderGeometry(1, 1.15, 1, 12, 14);
     // 台地基色压暗：按 HSL 只降明度（× MESA_DARKEN），保留岩石的暖色相，
     // 强光下不再发白，同时明暗面的对比度按比例保留。
     const mesaBase = new THREE.Color(theme.rockColor);
@@ -1014,7 +1027,9 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
         const fogMix = THREE.MathUtils.lerp(MESA_BOTTOM_FOG_MIX, MESA_TOP_FOG_MIX, heightNorm);
         // 岩层横纹（按世界高度）+ 顶端棱光 + 逐块色差：
         // 台地只有 10 块，这点纹理是让它们不再是「一根平涂的柱子」的关键。
-        const strata = 1 + 0.05 * Math.sin(mesaVertex.y * 0.28 + i * 1.7);
+        // 岩层横纹按归一化高度取样，这样不同高度的台地都是同一条层理节奏；
+        // 再叠一圈顶棱提亮和逐块色差，台地才不像「一根平涂的柱子」。
+        const strata = 1 + 0.055 * Math.sin(heightNorm * 13.0 + i * 1.7);
         const rim = 1 + 0.06 * heightNorm * heightNorm * heightNorm;
         const tint = 0.95 + 0.05 * Math.sin(i * 2.7 + 0.4);
         mesaColor
