@@ -40,8 +40,9 @@ const CLOUD_ZENITH_KEEP = 0.35;
 const MESA_DARKEN = 0.66;
 
 // 台地竖向渐变：底部混入雾色的比例（空气透视），顶部保留更多基色。
-const MESA_TOP_FOG_MIX = 0.1;
-const MESA_BOTTOM_FOG_MIX = 0.35;
+// 场景雾本身还会再压一层，所以烘焙量不能再高，否则台地会被洗成一块白纸。
+const MESA_TOP_FOG_MIX = 0.05;
+const MESA_BOTTOM_FOG_MIX = 0.24;
 // 台地朝向明暗：按面法线和假太阳方向点乘，向阳面提亮、背阳面压暗。
 const MESA_LIT = 1.06;
 const MESA_SHADE = 0.82;
@@ -930,7 +931,9 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
     // 远处台地：用被压扁的巨石做地平线轮廓
     // 台地不再用 InstancedMesh：每块要烘焙「竖向渐变 + 朝向明暗」的顶点色，
     // 而实例共享同一份几何体，做不到逐块变化。只有 10 块，各一份几何体开销可忽略。
-    const mesaGeometry = new THREE.CylinderGeometry(1, 1.15, 1, 7);
+    // 10 条侧边 + 3 段高度：侧边多一些，朝向明暗才有层次；
+    // 高度分段用来烘岩层横纹，否则上下两圈顶点只能插值出一条平滑渐变。
+    const mesaGeometry = new THREE.CylinderGeometry(1, 1.15, 1, 10, 3);
     // 台地基色压暗：按 HSL 只降明度（× MESA_DARKEN），保留岩石的暖色相，
     // 强光下不再发白，同时明暗面的对比度按比例保留。
     const mesaBase = new THREE.Color(theme.rockColor);
@@ -1009,7 +1012,15 @@ export function createScenery(scene: THREE.Scene, track: Track): Scenery {
         const heightNorm = THREE.MathUtils.clamp(mesaVertex.y / Math.max(topY, 1), 0, 1);
         // 竖向渐变：底部更暗、更往雾色靠，顶部保留更多基色
         const fogMix = THREE.MathUtils.lerp(MESA_BOTTOM_FOG_MIX, MESA_TOP_FOG_MIX, heightNorm);
-        mesaColor.copy(mesaBase).multiplyScalar(lit).lerp(mesaFog, fogMix);
+        // 岩层横纹（按世界高度）+ 顶端棱光 + 逐块色差：
+        // 台地只有 10 块，这点纹理是让它们不再是「一根平涂的柱子」的关键。
+        const strata = 1 + 0.05 * Math.sin(mesaVertex.y * 0.28 + i * 1.7);
+        const rim = 1 + 0.06 * heightNorm * heightNorm * heightNorm;
+        const tint = 0.95 + 0.05 * Math.sin(i * 2.7 + 0.4);
+        mesaColor
+          .copy(mesaBase)
+          .multiplyScalar(lit * strata * rim * tint)
+          .lerp(mesaFog, fogMix);
         colors[v * 3] = mesaColor.r;
         colors[v * 3 + 1] = mesaColor.g;
         colors[v * 3 + 2] = mesaColor.b;

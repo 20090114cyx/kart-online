@@ -565,13 +565,13 @@ parts.append(tube("HaloPillar", (0.0, -0.300, 0.855), (0.0, -0.320, 0.560), 0.01
 for sx in (-1, 1):
     tag = "L" if sx < 0 else "R"
     # 前上叉臂（内端埋进鼻锥侧面，不再从车身表面冒出「爪尖」；外端/轮心不动）
-    parts.append(tube(f"FUpF{tag}", (sx * 0.140, -0.590, 0.380), (sx * 0.775, -0.885, 0.395), 0.018, MAT_CARBON, segs=10))
-    parts.append(tube(f"FUpR{tag}", (sx * 0.090, -0.710, 0.360), (sx * 0.775, -0.845, 0.395), 0.018, MAT_CARBON, segs=10))
+    parts.append(tube(f"FUpF{tag}", (sx * 0.115, -0.590, 0.320), (sx * 0.775, -0.885, 0.395), 0.018, MAT_CARBON, segs=10))
+    parts.append(tube(f"FUpR{tag}", (sx * 0.080, -0.710, 0.312), (sx * 0.775, -0.845, 0.395), 0.018, MAT_CARBON, segs=10))
     # 前下叉臂
     parts.append(tube(f"FLoF{tag}", (sx * 0.145, -0.590, 0.262), (sx * 0.775, -0.885, 0.245), 0.018, MAT_CARBON, segs=10))
     parts.append(tube(f"FLoR{tag}", (sx * 0.095, -0.710, 0.268), (sx * 0.775, -0.845, 0.245), 0.018, MAT_CARBON, segs=10))
     # 前推杆
-    parts.append(tube(f"FPush{tag}", (sx * 0.755, -0.875, 0.255), (sx * 0.135, -0.605, 0.390), 0.016, MAT_CARBON, segs=10))
+    parts.append(tube(f"FPush{tag}", (sx * 0.755, -0.875, 0.255), (sx * 0.110, -0.605, 0.330), 0.016, MAT_CARBON, segs=10))
     # 前 upright（轴沿 X，插进轮毂）
     parts.append(cyl(f"FHub{tag}", 0.070, 0.075, (sx * 0.775, -0.865, 0.320), MAT_CARBON, axis="X", segs=16))
     # 前刹车导风罩：藏在轮胎内侧，不穿出胎面
