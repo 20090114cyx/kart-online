@@ -318,6 +318,10 @@ let pendingMode: GameMode = 1;
 let twoPlayer = false;
 let lastCountdownText = '';
 
+// 撞墙音效的边沿检测：wallHit 会随时间衰减，取「本帧峰值明显高于上一帧」才算新撞击
+let lastWallPeak = 0;
+let lastWallSoundAt = -1;
+
 // ---------------- 联机状态 ----------------
 const net = new NetClient();
 /** 当前这局是否是联机比赛 */
@@ -496,6 +500,8 @@ function resetRace(): void {
   document.body.classList.remove('finished');
   hideFinishOverlay();
   lastCountdownText = '';
+  lastWallPeak = 0;
+  lastWallSoundAt = -1;
   updateCountdownView();
   resizeCameras();
 }
@@ -1360,6 +1366,8 @@ function updateBoostPads(dt: number): void {
       if (Math.abs(r.kart.pos.y - pad.y) > 2.6) continue;
       r.kart.applyBoost(pad.boostTime, 3.2);
       r.boostCooldown = 0.85;
+      // 只有本机操控的车才出声，房主这边不会替远端玩家播加速带音
+      if (isLocalDriver(r)) audio.boostPad();
       break;
     }
   }
@@ -1386,6 +1394,11 @@ function rankOf(r: Racer): number {
 
 function activeHumans(): Racer[] {
   return racers.filter((r) => r.isPlayer);
+}
+
+/** 这台机器上真正被操控的车：线上模式只有本地位，双人同屏两台都算。 */
+function isLocalDriver(r: Racer): boolean {
+  return r === localRacer || (!onlineMode && r.isPlayer);
 }
 
 function leadingHumanScore(): number {
@@ -1514,6 +1527,12 @@ function applySnapshot(snapshot: NetSnapshot): void {
   for (let i = 0; i < snapshot.karts.length && i < racers.length; i++) {
     const s = snapshot.karts[i]!;
     const r = racers[i]!;
+    // 客机圈数来自房主快照，本地也要给一次过圈 / 冲线的听觉反馈
+    if (r === localRacer && s.lap > r.lap && snapshot.state !== 'countdown') {
+      if (s.lap >= totalLaps) audio.finish();
+      else if (s.lap === totalLaps - 1) audio.finalLap();
+      else audio.lap();
+    }
     r.lap = s.lap;
     r.progress = s.progress;
     r.finished = s.finished;
@@ -1700,6 +1719,10 @@ function updateCountdownView(): void {
   el.classList.remove('show');
   void el.offsetWidth;
   el.classList.add('show');
+
+  // 倒计时与发车音：只在文字真正切换时响一次，不会每帧重复
+  if (text === 'GO!') audio.countdown('go');
+  else if (text) audio.countdown(Number(text));
 }
 
 function formatTime(sec: number): string {
@@ -1910,6 +1933,22 @@ function update(dt: number): void {
 
   updateBoostPads(dt);
 
+  // ---------------- 撞击音效 ----------------
+  // 护栏碰撞和车车碰撞都会写 wallHit，取本机被操控车辆的峰值：
+  // 峰值明显跳升才算一次新撞击，持续顶墙时不会连成一片。
+  let wallPeak = 0;
+  for (const r of racers) {
+    if (isLocalDriver(r) && r.kart.wallHit > wallPeak) wallPeak = r.kart.wallHit;
+  }
+  if (wallPeak > 0.18 && wallPeak > lastWallPeak + 0.04) {
+    const audible = raceState === 'racing' || raceState === 'finished';
+    if (audible && raceTime - lastWallSoundAt > 0.22) {
+      audio.impact(wallPeak);
+      lastWallSoundAt = raceTime;
+    }
+  }
+  lastWallPeak = wallPeak;
+
   // ---------------- 进度 / 圈数 ----------------
   // 联机客机不本地计圈，圈数 / 完赛 / 名次全部以房主快照为准
   if (!guest) {
@@ -1946,6 +1985,13 @@ function update(dt: number): void {
 
       if (!locked && !r.finished && r.lastProgress > 0.75 && r.progress < 0.25) {
         r.lap++;
+
+        // 过圈提示：普通圈、最后一圈、冲线三种不同音效
+        if (isLocalDriver(r)) {
+          if (r.lap >= totalLaps) audio.finish();
+          else if (r.lap === totalLaps - 1) audio.finalLap();
+          else audio.lap();
+        }
 
         if (r.isPlayer) {
           if (r.bestTime <= 0 || r.lapTime < r.bestTime) r.bestTime = r.lapTime;
@@ -2284,6 +2330,7 @@ requestAnimationFrame(frame);
   hud1,
   hud2,
   input,
+  audio,
   particles,
   scene,
   renderer,

@@ -3,7 +3,8 @@
  *  - 引擎：锯齿波 + 方波 → 低通，音高随速度/加速变化
  *  - 漂移胎噪：白噪声 → 带通，音量随滑移角
  *  - 风噪：白噪声 → 高通，随速度平方
- *  - 小喷：噪声扫频 + 正弦上扬，一次性触发
+ *  - 小喷 / 加速带：噪声扫频 + 正弦上扬，一次性触发
+ *  - 事件音：倒计时、撞墙、过圈、最后一圈、冲线、界面点击
  *
  * 浏览器要求首次用户手势后才能出声，所以用 attach() 延迟初始化。
  */
@@ -34,6 +35,11 @@ export class GameAudio {
   private lastBoost = 0;
   private muted = false;
 
+  // 一次性音效的去重时间：同一时刻可能被多个 racer / 子步重复触发
+  private lastBoostPad = -1;
+  private lastLapAt = -10;
+  private lastUiAt = -10;
+
   attach(): void {
     const start = (): void => {
       this.init();
@@ -41,6 +47,22 @@ export class GameAudio {
     };
     window.addEventListener('keydown', start);
     window.addEventListener('pointerdown', start);
+
+    // 界面点击音：只认按钮 / 链接，驾驶用的触控键和画布不发声。
+    // 用捕获阶段是为了先于按钮自己的 click 处理，按下即响，手感更实。
+    window.addEventListener(
+      'pointerdown',
+      (e) => {
+        const target = e.target as HTMLElement | null;
+        if (!target || typeof target.closest !== 'function') return;
+        const hit = target.closest<HTMLElement>('button, a, [role="button"], .track-card');
+        if (!hit) return;
+        // 方向键 / 漂移键每按一次都响会盖住引擎声，直接排除
+        if (hit.hasAttribute('data-touch') || hit.id === 'touchDrift') return;
+        this.uiClick();
+      },
+      { capture: true },
+    );
   }
 
   private init(): void {
@@ -135,6 +157,149 @@ export class GameAudio {
     src2.start();
 
     this.windGain = wg;
+  }
+
+  /** 单音：8 ms 起音、指数衰减；给 slideTo 时做滑音。 */
+  private note(
+    freq: number,
+    delay: number,
+    dur: number,
+    opts: { type?: OscillatorType; gain?: number; slideTo?: number } = {},
+  ): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master) return;
+
+    const t = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    osc.type = opts.type ?? 'triangle';
+    osc.frequency.setValueAtTime(freq, t);
+    if (opts.slideTo) osc.frequency.exponentialRampToValueAtTime(opts.slideTo, t + dur);
+
+    const g = ctx.createGain();
+    const peak = opts.gain ?? 0.1;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + Math.min(0.008, dur * 0.4));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+    osc.connect(g);
+    g.connect(master);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+  }
+
+  /** 一段滤波噪声：默认带通，sweepTo 让中心频率随时间滑动。 */
+  private noiseBurst(
+    delay: number,
+    dur: number,
+    freq: number,
+    opts: { type?: BiquadFilterType; q?: number; gain?: number; sweepTo?: number } = {},
+  ): void {
+    const ctx = this.ctx;
+    const master = this.master;
+    const buf = this.noiseBuffer;
+    if (!ctx || !master || !buf) return;
+
+    const t = ctx.currentTime + delay;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = opts.type ?? 'bandpass';
+    filter.frequency.setValueAtTime(freq, t);
+    if (opts.sweepTo) filter.frequency.exponentialRampToValueAtTime(opts.sweepTo, t + dur);
+    filter.Q.value = opts.q ?? 1;
+
+    const g = ctx.createGain();
+    const peak = opts.gain ?? 0.1;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + Math.min(0.012, dur * 0.4));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(master);
+    // 随机起点：连续触发时不会每次都放同一段噪声，听感不重复
+    src.start(t, Math.random() * 1.5);
+    src.stop(t + dur + 0.02);
+  }
+
+  /** 一次性音效的节流：gap 秒内重复调用只响第一次。 */
+  private canPlay(gap: number): boolean {
+    if (!this.ctx) return false;
+    if (this.ctx.currentTime - this.lastLapAt < gap) return false;
+    this.lastLapAt = this.ctx.currentTime;
+    return true;
+  }
+
+  /** 倒计时：3 / 2 / 1 各一声，GO 更亮更长。 */
+  countdown(step: number | 'go'): void {
+    if (step === 'go') {
+      this.note(880, 0, 0.45, { type: 'square', gain: 0.055 });
+      this.note(1320, 0.01, 0.5, { type: 'triangle', gain: 0.07, slideTo: 1400 });
+      this.noiseBurst(0, 0.35, 900, { gain: 0.05, sweepTo: 2600, q: 0.9 });
+      return;
+    }
+    // 三声同音高、干脆利落；不叠噪声，免得和引擎低鸣糊在一起
+    this.note(720, 0, 0.11, { type: 'square', gain: 0.05 });
+    this.note(1080, 0, 0.09, { type: 'sine', gain: 0.028 });
+  }
+
+  /** 加速带：比漂移小喷更「硬」，一声金属弹片 + 快速上扬的气流。 */
+  boostPad(): void {
+    if (!this.ctx) return;
+    // update() 里靠这个时间戳压掉同一帧的通用小喷声，避免两层叠在一起
+    this.lastBoostPad = this.ctx.currentTime;
+    this.noiseBurst(0, 0.32, 900, { gain: 0.14, sweepTo: 4200, q: 1.2 });
+    this.note(320, 0, 0.24, { type: 'square', gain: 0.045, slideTo: 980 });
+    this.note(1560, 0.015, 0.1, { type: 'sine', gain: 0.045, slideTo: 2100 });
+  }
+
+  /** 撞墙 / 撞车：低频闷响 + 短促沙土噪声，强度 0..1。 */
+  impact(strength: number): void {
+    if (!this.ctx) return;
+    const amp = Math.min(1, Math.max(0, strength));
+    if (amp < 0.12) return;
+
+    this.note(120, 0, 0.2, { type: 'sine', gain: 0.14 * amp, slideTo: 44 });
+    this.noiseBurst(0, 0.15, 1100, { type: 'lowpass', gain: 0.12 * amp, sweepTo: 320 });
+    // 高速撞墙多一层金属刮擦；低速剐蹭就只是一声闷响
+    if (amp > 0.45) {
+      this.noiseBurst(0.01, 0.26, 2400, { q: 2.2, gain: 0.05 * amp, sweepTo: 1200 });
+    }
+  }
+
+  /** 过圈：两声轻快的上行提示音。 */
+  lap(): void {
+    if (!this.canPlay(0.3)) return;
+    this.note(880, 0, 0.14, { gain: 0.07 });
+    this.note(1318.5, 0.1, 0.3, { gain: 0.07 });
+  }
+
+  /** 进入最后一圈：三声更急的上行音，和普通过圈区分开。 */
+  finalLap(): void {
+    if (!this.canPlay(0.3)) return;
+    this.note(784, 0, 0.12, { type: 'square', gain: 0.045 });
+    this.note(988, 0.11, 0.12, { type: 'square', gain: 0.045 });
+    this.note(1318.5, 0.22, 0.34, { gain: 0.07 });
+  }
+
+  /** 冲线：一小段大调琶音，尾巴拖长一点。 */
+  finish(): void {
+    if (!this.canPlay(0.5)) return;
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((f, i) => this.note(f, i * 0.09, 0.5 - i * 0.05, { gain: 0.075 }));
+    this.note(1567.98, 0.36, 0.55, { gain: 0.05 });
+    this.noiseBurst(0.34, 0.4, 3200, { q: 1.4, gain: 0.03, sweepTo: 5200 });
+  }
+
+  /** 界面点击：非常轻的一声短促提示，不抢引擎声。 */
+  uiClick(): void {
+    if (!this.ctx || this.ctx.currentTime - this.lastUiAt < 0.05) return;
+    this.lastUiAt = this.ctx.currentTime;
+    this.note(1180 + Math.random() * 140, 0, 0.045, { type: 'sine', gain: 0.032 });
+    this.note(590, 0, 0.04, { type: 'sine', gain: 0.018 });
   }
 
   private boostSound(): void {
@@ -250,7 +415,9 @@ export class GameAudio {
       this.windGain.gain.setTargetAtTime(ratio * ratio * 0.05, t, 0.15);
     }
 
-    if (s.boostTimer > 0.05 && this.lastBoost <= 0.05) this.boostSound();
+    if (s.boostTimer > 0.05 && this.lastBoost <= 0.05 && t - this.lastBoostPad > 0.25) {
+      this.boostSound();
+    }
     this.lastBoost = s.boostTimer;
   }
 

@@ -6,6 +6,8 @@ const RAIL_HEIGHT = 1.1;
 export interface KartBody {
   pos: THREE.Vector3;
   vel: THREE.Vector3;
+  /** 撞击强度 0..1，Kart 用它驱动镜头抖动与撞击音效；纯几何测试的假车身可以不实现 */
+  wallHit?: number;
 }
 
 export interface PathProjection {
@@ -285,6 +287,8 @@ export class TrackPath {
     if (airborne) return;
     const vn = k.vel.x * nx + k.vel.z * nz;
     if (vn > 0) {
+      // 记录撞击强度（26 m/s 进墙算满强度）给镜头抖动和撞击音效用
+      k.wallHit = Math.max(k.wallHit ?? 0, Math.min(1, vn / 26));
       k.vel.x -= nx * vn * 1.35;
       k.vel.z -= nz * vn * 1.35;
       k.vel.multiplyScalar(0.9);
