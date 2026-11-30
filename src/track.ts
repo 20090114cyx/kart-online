@@ -2193,6 +2193,22 @@ export class Track {
             for (let r = crestRow; r < rows; r++) offs[r] = Math.min(offs[r]!, apronCap);
           }
 
+          // 层间凹槽 AO：只比较相邻两行的横向偏移（相对关系，不看绝对高度），
+          // 所以台地收边、背坡被支路截断的位置不会跟着一起变暗。
+          const grooveAO: number[] = new Array<number>(rows).fill(1);
+          for (let r = 0; r < rows; r++) {
+            if (r > 0) {
+              // 这一层比下面那层明显内收：风化凹槽，按深度最多压暗 12%
+              const recess = offs[r - 1]! - offs[r]!;
+              if (recess > 0.1) grooveAO[r] = 1 - 0.12 * smoothstep(0.1, 0.45, recess);
+            }
+            // 挑檐下：上面一层明显外凸，这一行压在檐口的阴影里，再压 4%。
+            // 台地顶面（r > crestRow）是朝天面，不受檐口影响，保持提亮。
+            if (r < crestRow && offs[r + 1]! > offs[r]! + 0.1) {
+              grooveAO[r] = grooveAO[r]! * 0.96;
+            }
+          }
+
           for (let r = 0; r < rows; r++) {
             const pr = profile[r]!;
             const base = (k * rows + r) * 3;
@@ -2208,7 +2224,32 @@ export class Track {
             positions[base + 1] = p.y - 0.35 + top * pr.y;
             positions[base + 2] = wz;
 
-            const shade = pr.s * segJitter;
+            // 烘焙进顶点色的静态光照（沿用线性空间：rock * shade），
+            // 让岩壁有墙脚接触阴影、层间暗线、檐口阴影和受光的台地顶面。
+            // 1) 墙脚与地面相接处逐渐展开
+            const footAO = 0.72 + 0.28 * smoothstep(0, 0.35, pr.y);
+            // 2) 顶棱阴影：棱线本身最暗，后一行稍浅；内立面整体比台地略暗
+            const crestAO =
+              r === crestRow
+                ? 0.9
+                : r === crestRow + 1
+                  ? 0.94
+                  : r < crestRow
+                    ? 1 - 0.05 * (1 - pr.y)
+                    : 1;
+            // 3) 台地顶面按高度提亮，最多 8%（阳光打得到的地方）。
+            // crestRow 是棱线本身，归顶棱阴影管；提亮只给棱线之后的朝天面，
+            // 否则 0.90 的棱线阴影会被 1.08 抵消掉，顶棱下就看不到暗带了。
+            const terraceAO = r > crestRow ? 1 + 0.08 * smoothstep(0.7, 1.0, pr.y) : 1;
+            // 4) 竖向水痕/污渍：k、r 的确定性低频条纹，不用随机数
+            const streak = 1 + 0.04 * Math.sin(k * 0.37 + r * 1.9) * Math.sin(k * 0.11 + 1.3);
+            // 5) 每列整体明度低频抖动（叠加在 segJitter 的 ±4% 之上）
+            const colJitter = 1 + 0.03 * Math.sin(k * 0.043 + z * 1.9 + side * 0.7);
+            let light = footAO * grooveAO[r]! * crestAO * terraceAO * streak * colJitter;
+            // 压暗有底线（别把墙脚压成黑块），提亮封顶（别爆白）
+            light = Math.min(1.06, Math.max(0.55, light));
+
+            const shade = pr.s * segJitter * light;
             colors[base] = Math.min(1, rock.r * shade);
             colors[base + 1] = Math.min(1, rock.g * shade);
             colors[base + 2] = Math.min(1, rock.b * shade);
@@ -2338,7 +2379,8 @@ export class Track {
             new THREE.Vector3(size, size * (0.5 + screeRandom() * 0.3), size * (0.8 + screeRandom() * 0.4)),
           );
           screeMatrices.push(m);
-          screeColor.copy(rock).multiplyScalar(0.82 + screeRandom() * 0.16);
+          // 山脚碎石整体再压暗 6%，贴在墙脚的接触阴影里更自然
+          screeColor.copy(rock).multiplyScalar((0.82 + screeRandom() * 0.16) * 0.94);
           screeColors.push(screeColor.clone());
         }
       }

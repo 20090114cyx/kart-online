@@ -41,6 +41,11 @@ const INNER_RING: Array<[number, number]> = [
   [INNER_HALF_WIDTH, 0],
 ];
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
 function ringPoint(k: number, outer: boolean): [number, number] {
   const [x, y] = INNER_RING[k]!;
   if (!outer) return [x, y];
@@ -289,6 +294,44 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
     }
   }
 
+  // ---------------- 内壁明暗烘焙 ----------------
+  // 顶点色只在这里算一次（每帧不碰），直接以线性乘数写进 buffer。
+  // u：沿隧道方向的进度（0 = 入口环，1 = 出口环；环距均匀，等价于里程比例）
+  // h：该顶点在内壁截面里离地的高度比例（0 = 墙脚，1 = 拱顶）
+  const innerColors = new Float32Array(rings * INNER_RING.length * 3);
+  const spanDenom = Math.max(1, rings - 1);
+  for (let r = 0; r < rings; r++) {
+    const u = r / spanDenom;
+    for (let k = 0; k < INNER_RING.length; k++) {
+      const h = INNER_RING[k]![1] / INNER_HEIGHT;
+
+      // 纵向纵深：两洞口 0.94，正中间约 0.84，用 sin 平滑过渡而不是两段直线
+      let shade = 0.94 - 0.10 * Math.sin(Math.PI * u);
+
+      // 墙脚接触阴影：最底下压 20%，到 0.30 高度恢复正常
+      shade *= 0.80 + 0.20 * smoothstep(0, 0.3, h);
+
+      // 拱顶轻微压暗：h > 0.85 后最多再压 5%，避免顶部一片死白
+      shade *= 1 - 0.05 * smoothstep(0.85, 1, h);
+
+      // 洞口日光溢入：靠近两端最多提亮 6%，给入口一点自然光过渡
+      shade *= 1 + 0.06 * smoothstep(0.06, 0, u);
+      shade *= 1 + 0.06 * smoothstep(0.94, 1, u);
+
+      // 确定性低频噪声（纯 sin，不用随机数）：打散规则色带，幅度 ±2.5%
+      shade *= 1 + 0.025 * (
+        0.62 * Math.sin(u * 9.7 + h * 5.3 + 0.6) +
+        0.38 * Math.sin(u * 3.9 - h * 11.2 + 2.1)
+      );
+
+      const v = Math.min(1, Math.max(0, shade));
+      const o = (r * INNER_RING.length + k) * 3;
+      innerColors[o] = v;
+      innerColors[o + 1] = v;
+      innerColors[o + 2] = v;
+    }
+  }
+
   const indices: number[] = [];
   for (let r = 0; r < rings - 1; r++) {
     for (let k = 0; k < INNER_RING.length - 1; k++) {
@@ -307,12 +350,14 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
     roughness: 0.92,
     metalness: 0,
     side: THREE.DoubleSide,
+    vertexColors: true,
   });
   materials.push(innerMat);
 
   const innerGeo = new THREE.BufferGeometry();
   innerGeo.setAttribute('position', new THREE.BufferAttribute(innerPos, 3));
   innerGeo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  innerGeo.setAttribute('color', new THREE.BufferAttribute(innerColors, 3));
   innerGeo.setIndex(indices);
   innerGeo.computeVertexNormals();
   const innerMesh = new THREE.Mesh(innerGeo, innerMat);
@@ -597,7 +642,7 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
   const quat = new THREE.Quaternion();
   const up = new THREE.Vector3(0, 1, 0);
   // 记录每盏顶灯的位置，下面光柱 / 地面反光直接复用，避免和灯错位
-  const ceilingLamps: Array<{ x: number; y: number; z: number; groundY: number; heading: number }> = [];
+  const ceilingLamps: Array<{ x: number; y: number; z: number; groundY: number; heading: number; u: number }> = [];
   let bar = 0;
   for (let b = 0; b < barCount; b++) {
     const r = Math.round((b + 0.5) * ((rings - 1) / barCount));
@@ -615,7 +660,7 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
       const lz = p.z + rz * off;
       matrix.compose(new THREE.Vector3(lx, ly, lz), quat, new THREE.Vector3(1, 1, 1));
       bars.setMatrixAt(bar++, matrix);
-      ceilingLamps.push({ x: lx, y: ly, z: lz, groundY: p.y, heading });
+      ceilingLamps.push({ x: lx, y: ly, z: lz, groundY: p.y, heading, u: (b + 0.5) / barCount });
     }
   }
   bars.count = bar;
@@ -645,7 +690,7 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
     map: shaftTex,
     color: 0xfff2d8,
     transparent: true,
-    opacity: 0.085,
+    opacity: 0.075,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     side: THREE.DoubleSide,
@@ -657,14 +702,39 @@ export function createTunnel(path: TrackPath, tStart: number, tEnd: number): Tun
   shafts.name = 'TunnelLightShafts';
   shafts.renderOrder = 2;
   shafts.frustumCulled = false;
+  const shaftColor = new THREE.Color();
   for (let k = 0; k < ceilingLamps.length; k++) {
     const lamp = ceilingLamps[k]!;
     // 上端贴洞顶（顶灯下方一点），下端接近路面
     const topY = lamp.y + 0.08;
     matrix.makeTranslation(lamp.x, topY - shaftHeight * 0.5, lamp.z);
     shafts.setMatrixAt(k, matrix);
+    // 实例色默认白色，实际亮度每帧按相机距离改写（见下面的 onBeforeRender）
+    shafts.setColorAt(k, shaftColor.setScalar(1));
   }
   shafts.instanceMatrix.needsUpdate = true;
+  if (shafts.instanceColor) shafts.instanceColor.needsUpdate = true;
+
+  // 光柱是加法混合的双面圆柱，相机走进它内部时会在屏幕上糊成一大片白幕。
+  // 每帧按相机到灯的水平距离淡出：脚下和眼前的光柱几乎不可见，
+  // 10 m 外才恢复完整亮度，远处仍能看到一束束光。
+  // 另外洞口附近的灯柱会直接衬在天空上，变成两片白色斜幕，
+  // 所以两端的灯统一再乘一个「离洞口」渐隐。
+  shafts.onBeforeRender = (_renderer, _scene, camera) => {
+    const cx = camera.position.x;
+    const cz = camera.position.z;
+    for (let k = 0; k < ceilingLamps.length; k++) {
+      const lamp = ceilingLamps[k]!;
+      const d = Math.hypot(lamp.x - cx, lamp.z - cz);
+      const t = Math.max(0, Math.min(1, (d - 3.0) / 9.0));
+      // smoothstep，近处 0、远处 1
+      const fade = t * t * (3 - 2 * t);
+      const edge = Math.min(lamp.u, 1 - lamp.u);
+      const portal = smoothstep(0.04, 0.16, edge);
+      shafts.setColorAt(k, shaftColor.setScalar(fade * portal));
+    }
+    if (shafts.instanceColor) shafts.instanceColor.needsUpdate = true;
+  };
   group.add(shafts);
 
   // 潮湿路面的椭圆反光贴片：加法混合，看起来像灯光的倒影
