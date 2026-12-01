@@ -1062,6 +1062,12 @@ function updateNetHud(): void {
     return;
   }
   hudNetEl.hidden = false;
+  // 房主自己就是权威端，延迟只测「本机 ↔ 服务器」；直连后这个数不代表手感延迟
+  if (net.link === 'p2p' && onlineHost) {
+    hudNetEl.textContent = 'P2P 直连';
+    hudNetEl.dataset.level = 'good';
+    return;
+  }
   const ms = onlineHost ? serverRtt : linkRtt;
   const label = onlineHost ? '服务器' : net.link === 'p2p' ? 'P2P' : '中继';
   if (!(ms > 0)) {
