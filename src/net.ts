@@ -82,6 +82,19 @@ type VoidHandler = () => void;
 type MessageHandler = (message: string) => void;
 type CloseHandler = (wasInRoom: boolean) => void;
 
+export interface NetConnectOptions {
+  /** 首次连接失败后再重试几次（Render 免费档冷启动要几十秒）。 */
+  retries?: number;
+  /** 每次重试前回调，用来在大厅显示「服务器唤醒中…」。 */
+  onRetry?: (attempt: number, delayMs: number) => void;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
 export class NetClient {
   selfId = '';
   code = '';
@@ -108,6 +121,11 @@ export class NetClient {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
+  /** 是否正在建立连接（含重试等待）。 */
+  get connecting(): boolean {
+    return this.opening !== null;
+  }
+
   get isHost(): boolean {
     return this.selfId !== '' && this.selfId === this.hostId;
   }
@@ -117,28 +135,51 @@ export class NetClient {
   }
 
   /** 连接 /ws（Vite 代理到房间服务器）。重复调用复用同一个连接。 */
-  connect(): Promise<void> {
+  connect(options: NetConnectOptions = {}): Promise<void> {
     if (this.ws?.readyState === WebSocket.OPEN) return Promise.resolve();
     if (this.opening) return this.opening;
 
-    this.opening = new Promise<void>((resolve, reject) => {
+    const retries = Math.max(0, options.retries ?? 0);
+    this.closedByUs = false;
+
+    this.opening = (async () => {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await this.openSocket();
+          return;
+        } catch (err) {
+          if (attempt >= retries || this.closedByUs) throw err;
+          const delay = Math.min(5000, 700 * 2 ** attempt);
+          options.onRetry?.(attempt + 1, delay);
+          await sleep(delay);
+          if (this.closedByUs) throw err;
+        }
+      }
+    })().finally(() => {
+      this.opening = null;
+    });
+
+    return this.opening;
+  }
+
+  /** 建一条 WebSocket；失败或掉线由调用方决定是否重试。 */
+  private openSocket(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${window.location.host}/ws`;
-      let settled = false;
+      let opened = false;
 
       let ws: WebSocket;
       try {
         ws = new WebSocket(url);
       } catch {
-        this.opening = null;
         reject(new Error('无法创建 WebSocket 连接'));
         return;
       }
       this.ws = ws;
 
       ws.addEventListener('open', () => {
-        settled = true;
-        this.opening = null;
+        opened = true;
         resolve();
       });
 
@@ -147,29 +188,23 @@ export class NetClient {
       });
 
       ws.addEventListener('error', () => {
-        if (!settled) {
-          settled = true;
-          this.opening = null;
-          reject(new Error('无法连接房间服务器'));
-        }
+        // 没打开就报错 = 连不上（服务器没起 / 免费档休眠中）
+        if (!opened) reject(new Error('无法连接房间服务器'));
       });
 
       ws.addEventListener('close', () => {
         const wasInRoom = this.roomState !== 'idle';
-        this.ws = null;
-        this.opening = null;
+        if (this.ws === ws) this.ws = null;
         this.resetRoom();
-        if (!settled) {
-          settled = true;
+        if (!opened) {
           reject(new Error('无法连接房间服务器'));
+          return;
         }
         const intentional = this.closedByUs;
         this.closedByUs = false;
         if (!intentional) this.onClose?.(wasInRoom);
       });
     });
-
-    return this.opening;
   }
 
   async createRoom(name: string): Promise<void> {

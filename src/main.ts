@@ -897,6 +897,32 @@ function openOnlineLobby(): void {
     setLobbyStatus(net.connected ? '已连接房间服务器' : '创建或加入房间后开始');
   }
   void updateLanHint();
+  prewarmRoomServer();
+}
+
+/** 公网免费档会休眠：进大厅就先在后台把连接唤醒。 */
+function prewarmRoomServer(): void {
+  if (net.connected && !net.connecting) return;
+  if (!net.connected) setLobbyStatus('正在连接房间服务器…');
+  void net
+    .connect({
+      retries: 3,
+      onRetry: (attempt) => {
+        if (lobbyEl?.classList.contains('show') && !net.inRoom) {
+          setLobbyStatus(`服务器唤醒中…（第 ${attempt} 次重试）`);
+        }
+      },
+    })
+    .then(() => {
+      if (lobbyEl?.classList.contains('show') && !net.inRoom && !net.connecting) {
+        setLobbyStatus('已连接房间服务器');
+      }
+    })
+    .catch(() => {
+      if (lobbyEl?.classList.contains('show') && !net.inRoom) {
+        setLobbyStatus(connectFailureHint(), true);
+      }
+    });
 }
 
 /**
@@ -1118,7 +1144,7 @@ net.onClose = (wasInRoom) => {
   leaveRoom();
   if (wasRacing) openTrackMenu();
   openOnlineLobby();
-  setLobbyStatus(wasInRoom || wasRacing ? '与房间服务器断开' : '无法连接房间服务器', true);
+  setLobbyStatus(wasInRoom || wasRacing ? '与房间服务器断开' : connectFailureHint(), true);
 };
 
 function restartRace(): void {
@@ -1173,6 +1199,7 @@ async function joinRoomFromLobby(): Promise<void> {
   await withLobbyBusy(async () => {
     setLobbyStatus('正在加入房间…');
     try {
+      await connectRoomServer();
       await net.joinRoom(code, lobbyName());
     } catch (err) {
       setLobbyStatus(errorText(err), true);
@@ -1180,10 +1207,44 @@ async function joinRoomFromLobby(): Promise<void> {
   });
 }
 
+/** 本机 / 内网页面：连接失败几乎都是房间服务器没启动。 */
+function isLocalPage(): boolean {
+  const host = location.hostname;
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  );
+}
+
+function connectFailureHint(): string {
+  return isLocalPage()
+    ? '连不上房间服务器：请先双击「局域网开服.bat」（或 npm run lan）'
+    : '连不上房间服务器：免费服务器可能正在唤醒，等 20 秒再点一次';
+}
+
+/** 带自动重试的连接，Render 免费档冷启动（503 / 秒断）也能连上。 */
+async function connectRoomServer(): Promise<void> {
+  if (net.connected) return;
+  try {
+    await net.connect({
+      retries: 6,
+      onRetry: (attempt) => setLobbyStatus(`服务器唤醒中…（第 ${attempt} 次重试）`),
+    });
+  } catch {
+    throw new Error(connectFailureHint());
+  }
+}
+
 document.getElementById('olCreate')?.addEventListener('click', () => {
   void withLobbyBusy(async () => {
     setLobbyStatus('正在创建房间…');
     try {
+      await connectRoomServer();
       await net.createRoom(lobbyName());
     } catch (err) {
       setLobbyStatus(errorText(err), true);
