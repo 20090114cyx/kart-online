@@ -280,6 +280,26 @@ function handleRequestRestart(ws) {
   if (host) send(host.ws, { t: 'requestRestart' });
 }
 
+/**
+ * WebRTC 信令转发：offer / answer / ICE 原样转给同房间的另一位玩家。
+ * 服务器不解析 SDP，只做一次转发，真正的游戏数据走浏览器直连。
+ */
+function handleSignal(ws, message) {
+  const room = getRoom(ws);
+  const session = sessions.get(ws);
+  if (!room || !session) return;
+
+  const data = message.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  const kind = data.kind;
+  if (kind !== 'offer' && kind !== 'answer' && kind !== 'ice') return;
+
+  for (const player of room.players.values()) {
+    if (player.id === session.id) continue;
+    send(player.ws, { t: 'signal', from: session.id, data });
+  }
+}
+
 function handleMessage(ws, raw) {
   let message;
   try {
@@ -327,6 +347,9 @@ function handleMessage(ws, raw) {
       break;
     case 'requestRestart':
       handleRequestRestart(ws);
+      break;
+    case 'signal':
+      handleSignal(ws, message);
       break;
     default:
       sendError(ws, '未知消息类型');

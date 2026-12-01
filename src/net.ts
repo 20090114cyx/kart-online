@@ -7,6 +7,10 @@
  *  - 客机把本地输入发给房主，接收快照并做本地预测 / 远端插值。
  */
 
+import { P2PLink, type P2PSignal } from './p2p';
+
+export type NetLink = 'relay' | 'p2p';
+
 export interface NetPlayer {
   id: string;
   name: string;
@@ -81,7 +85,6 @@ type PongHandler = (ts: number) => void;
 type VoidHandler = () => void;
 type MessageHandler = (message: string) => void;
 type CloseHandler = (wasInRoom: boolean) => void;
-
 export interface NetConnectOptions {
   /** 首次连接失败后再重试几次（Render 免费档冷启动要几十秒）。 */
   retries?: number;
@@ -112,6 +115,16 @@ export class NetClient {
   onRoomClosed: MessageHandler | null = null;
   onError: MessageHandler | null = null;
   onClose: CloseHandler | null = null;
+  /** 数据通道变化：relay = 走服务器中继，p2p = 浏览器直连 */
+  onLink: ((link: NetLink) => void) | null = null;
+
+  /** 当前游戏数据走哪条路 */
+  link: NetLink = 'relay';
+  /** 直连状态，UI 用来提示「正在打洞 / 已直连 / 改走中继」 */
+  p2pState: 'idle' | 'connecting' | 'open' | 'failed' = 'idle';
+
+  private p2p: P2PLink | null = null;
+  private lastStateTick = 0;
 
   private ws: WebSocket | null = null;
   private opening: Promise<void> | null = null;
@@ -230,6 +243,8 @@ export class NetClient {
   }
 
   sendInput(input: NetInput, seq: number, ts = 0): void {
+    // 直连建立后输入直接打给房主，不再绕服务器
+    if (this.p2p?.open && this.p2p.sendCtrl({ t: 'input', id: this.selfId, input, seq, ts })) return;
     this.send({ t: 'input', input, seq, ts });
   }
 
@@ -239,6 +254,8 @@ export class NetClient {
   }
 
   sendState(state: NetSnapshot): void {
+    // 快照走不可靠通道：丢一帧无所谓，但不能被队头阻塞
+    if (this.p2p?.open && this.p2p.sendState({ t: 'state', state })) return;
     this.send({ t: 'state', state });
   }
 
@@ -259,6 +276,9 @@ export class NetClient {
   }
 
   private resetRoom(): void {
+    this.stopP2P();
+    this.p2pState = 'idle';
+    this.lastStateTick = 0;
     this.selfId = '';
     this.code = '';
     this.hostId = '';
@@ -278,20 +298,33 @@ export class NetClient {
     } catch {
       return;
     }
+    this.dispatch(msg);
+  }
 
+  /** 服务器消息和 P2P 数据通道消息走同一套处理逻辑。 */
+  private dispatch(msg: Record<string, unknown>): void {
     switch (msg.t) {
       case 'room': {
         const room = msg as unknown as NetRoomInfo;
+        const playerCount = Array.isArray(room.players) ? room.players.length : 0;
+        const previous = this.players.length;
         this.selfId = room.selfId;
         this.code = room.code;
         this.hostId = room.hostId;
         this.players = Array.isArray(room.players) ? room.players : [];
         this.roomState = room.state === 'racing' ? 'racing' : 'lobby';
         this.onRoom?.(room);
+        this.syncP2P(playerCount, previous);
+        break;
+      }
+      case 'signal': {
+        const data = msg.data as P2PSignal | undefined;
+        if (data) void this.handleSignal(data);
         break;
       }
       case 'start': {
         this.roomState = 'racing';
+        this.lastStateTick = 0;
         this.onStart?.(msg as unknown as NetStart);
         break;
       }
@@ -307,10 +340,18 @@ export class NetClient {
         break;
       case 'state': {
         const state = msg.state as NetSnapshot | undefined;
-        if (state && Array.isArray(state.karts)) this.onState?.(state);
+        if (!state || !Array.isArray(state.karts)) break;
+        // 直连的不可靠通道会乱序到达，丢掉比上一帧旧的快照
+        const tick = Number(state.tick ?? 0);
+        if (tick > 0) {
+          if (tick <= this.lastStateTick) break;
+          this.lastStateTick = tick;
+        }
+        this.onState?.(state);
         break;
       }
       case 'restart':
+        this.lastStateTick = 0;
         this.onRestart?.();
         break;
       case 'requestRestart':
@@ -326,6 +367,78 @@ export class NetClient {
       default:
         break;
     }
+  }
+
+  // ---------------- P2P 直连 ----------------
+
+  /** 房间里凑够两个人就开始打洞；人走了就收掉。 */
+  private syncP2P(playerCount: number, previousCount: number): void {
+    if (playerCount < 2) {
+      if (previousCount >= 2) {
+        this.stopP2P();
+        this.p2pState = 'idle';
+      }
+      return;
+    }
+    if (this.p2p || this.p2pState === 'connecting' || this.p2pState === 'open') return;
+    if (this.p2pState === 'failed') return;
+    // 客机发起（由它建数据通道），房主被动应答
+    this.startP2P(this.isHost ? 'answerer' : 'offerer');
+  }
+
+  private startP2P(role: 'offerer' | 'answerer'): void {
+    this.p2p?.close();
+    this.p2pState = 'connecting';
+    let link: P2PLink;
+    try {
+      link = new P2PLink({
+        role,
+        sendSignal: (signal) => this.send({ t: 'signal', data: signal }),
+        onOpen: () => {
+          if (this.p2p !== link) return;
+          this.setLink('p2p');
+          this.p2pState = 'open';
+        },
+        onData: (_channel, data) => {
+          if (this.p2p !== link) return;
+          this.dispatch(data);
+        },
+        onFail: (_reason) => {
+          if (this.p2p !== link) return;
+          this.p2p = null;
+          this.p2pState = 'failed';
+          this.setLink('relay');
+        },
+      });
+    } catch {
+      // 浏览器不支持 / 被安全策略禁用：安静退回服务器中继
+      this.p2p = null;
+      this.p2pState = 'failed';
+      this.setLink('relay');
+      return;
+    }
+    this.p2p = link;
+  }
+
+  private async handleSignal(signal: P2PSignal): Promise<void> {
+    // 房主收到客机的 offer 才开始建连
+    if (!this.p2p) {
+      if (signal.kind !== 'offer') return;
+      this.startP2P('answerer');
+    }
+    await this.p2p?.handleSignal(signal);
+  }
+
+  private stopP2P(): void {
+    this.p2p?.close();
+    this.p2p = null;
+    this.setLink('relay');
+  }
+
+  private setLink(link: NetLink): void {
+    if (this.link === link) return;
+    this.link = link;
+    this.onLink?.(link);
   }
 }
 

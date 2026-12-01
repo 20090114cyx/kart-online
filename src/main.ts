@@ -1063,7 +1063,7 @@ function updateNetHud(): void {
   }
   hudNetEl.hidden = false;
   const ms = onlineHost ? serverRtt : linkRtt;
-  const label = onlineHost ? '服务器' : '链路';
+  const label = onlineHost ? '服务器' : net.link === 'p2p' ? 'P2P' : '中继';
   if (!(ms > 0)) {
     hudNetEl.textContent = `${label} --`;
     hudNetEl.dataset.level = 'unknown';
@@ -1072,6 +1072,15 @@ function updateNetHud(): void {
   hudNetEl.textContent = `${label} ${Math.round(ms)}ms`;
   hudNetEl.dataset.level = ms <= 120 ? 'good' : ms <= 250 ? 'ok' : 'bad';
 }
+
+// 直连建立 / 退回中继时在大厅里说一声
+net.onLink = (link) => {
+  if (link === 'p2p') {
+    setLobbyStatus('已建立 P2P 直连，游戏数据不经过服务器');
+  } else if (onlineMode || pendingMode === 3) {
+    setLobbyStatus('直连未建立，已改用服务器中继（仍可正常比赛）');
+  }
+};
 
 // ---------------- 网络事件 ----------------
 net.onRoom = (room) => {
