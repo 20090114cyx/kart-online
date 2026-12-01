@@ -14,6 +14,7 @@ import { GameAudio } from './audio';
 import { SkidMarks } from './skids';
 import { PostFX, type SplitView } from './postfx';
 import { AiDriver, type AiSpec } from './ai';
+import { ItemSystem, ITEM_INFO, type ItemEvent, type ItemId } from './items';
 import { Minimap, type MinimapPlayer } from './minimap';
 import { createTrackLayout } from './trackLayout';
 import { TRACK_DEFS, type TrackDef } from './trackDefs';
@@ -62,6 +63,11 @@ scene.add(track.group);
 let scenery: Scenery = createScenery(scene, track);
 scene.add(scenery.group);
 
+// ---------------- 道具赛 ----------------
+const items = new ItemSystem(scene);
+/** 道具赛开关：单人由菜单切换，联机由房主决定后随 start 广播 */
+let itemsEnabled = false;
+
 // ---------------- 赛车 ----------------
 interface Racer {
   kart: Kart;
@@ -98,6 +104,15 @@ interface Racer {
   autopilot: boolean;
   /** 连续卡在路外的时间（秒），超过阈值就复位回赛道 */
   outTime: number;
+  // ---------------- 道具赛 ----------------
+  item: ItemId | 0;
+  itemRoulette: number;
+  shield: number;
+  slow: number;
+  slowScale: number;
+  stun: number;
+  /** AI 用道具的思考节奏 */
+  itemAiTimer: number;
 }
 
 interface AiEntry extends AiSpec {
@@ -192,6 +207,13 @@ function makeRacer(params: {
     mapColor: params.mapColor,
     autopilot: false,
     outTime: 0,
+    item: 0,
+    itemRoulette: 0,
+    shield: 0,
+    slow: 0,
+    slowScale: 1,
+    stun: 0,
+    itemAiTimer: 0,
   };
 }
 
@@ -453,6 +475,7 @@ function resetNetReplayState(): void {
 
 function resetRace(): void {
   resetNetReplayState();
+  items.reset();
   for (const r of racers) {
     const pose = gridPose(r.gridSlot);
     r.kart.reset(pose.pos, pose.heading);
@@ -486,6 +509,13 @@ function resetRace(): void {
       r.driver = r.aiSpec ? new AiDriver(track, r.kart, r.aiSpec) : null;
     }
     r.skids.clear();
+    r.item = 0;
+    r.itemRoulette = 0;
+    r.shield = 0;
+    r.slow = 0;
+    r.slowScale = 1;
+    r.stun = 0;
+    r.itemAiTimer = 0;
   }
 
   // 不上场的车也清掉残留状态，切模式时不会突然出现在赛道上
@@ -530,6 +560,7 @@ function bindTrack(): void {
   minimap2?.dispose();
   minimap1 = minimapCanvas1 ? new Minimap(minimapCanvas1, track.layout) : null;
   minimap2 = minimapCanvas2 ? new Minimap(minimapCanvas2, track.layout) : null;
+  items.setTrack(track);
 
   totalLaps = track.def.laps;
   for (const el of document.querySelectorAll<HTMLElement>('[data-hud="trackName"]')) {
@@ -614,6 +645,23 @@ setupOrientationGate();
 // ---------------- 选图界面 ----------------
 const trackCardsEl = document.getElementById('trackCards');
 const trackHintEl = document.getElementById('trackHint');
+const itemToggleEl = document.getElementById('tsItems') as HTMLButtonElement | null;
+
+function updateItemToggle(): void {
+  if (!itemToggleEl) return;
+  itemToggleEl.textContent = itemsEnabled ? '道具赛：开' : '道具赛：关';
+  itemToggleEl.classList.toggle('on', itemsEnabled);
+  itemToggleEl.setAttribute('aria-pressed', itemsEnabled ? 'true' : 'false');
+}
+
+function toggleItems(): void {
+  // v1 双人同屏只有一套道具 HUD，先不开道具赛
+  if (pendingMode === 2) return;
+  itemsEnabled = !itemsEnabled;
+  updateItemToggle();
+  updateTrackHint();
+  audio.uiClick();
+}
 
 function makeEl(tag: string, className: string, text?: string): HTMLElement {
   const node = document.createElement(tag);
@@ -705,7 +753,9 @@ function updateTrackHint(): void {
   } else {
     modeText = '← → 切换 · Enter 开始';
   }
-  trackHintEl.textContent = `已选 ${def.name} · ${def.laps} 圈 · ${def.branches.length} 条支路 · ${modeText}`;
+  trackHintEl.textContent = `已选 ${def.name} · ${def.laps} 圈 · ${def.branches.length} 条支路 · ${modeText}${
+    itemsEnabled ? ' · 道具赛：撞箱子抽道具，E 使用' : ''
+  }`;
 }
 
 function selectTrack(index: number): void {
@@ -763,7 +813,7 @@ function startRace(): void {
       setLobbyStatus('比赛已经开始');
       return;
     }
-    net.start(TRACK_DEFS[menuIndex]!.id);
+    net.start(TRACK_DEFS[menuIndex]!.id, itemsEnabled);
     return;
   }
   startLocalRace();
@@ -775,6 +825,11 @@ function startLocalRace(): void {
   onlineHost = false;
   localRacer = player;
   twoPlayer = pendingMode === 2;
+  if (twoPlayer && itemsEnabled) {
+    // 双人同屏 v1 不做道具，避免两个 HUD 抢位置
+    itemsEnabled = false;
+    updateItemToggle();
+  }
   input.setTwoPlayer(twoPlayer);
 
   const def = TRACK_DEFS[menuIndex]!;
@@ -802,6 +857,8 @@ function beginOnlineRace(msg: NetStart): void {
   onlineHost = net.isHost;
   twoPlayer = false;
   pendingMode = 3;
+  itemsEnabled = msg.items === true;
+  updateItemToggle();
   input.setTwoPlayer(false);
   onlineNames = namesFromPlayers(msg.players);
   if (msg.players.length < 2) onlineNames.guest = '电脑';
@@ -1120,6 +1177,15 @@ net.onInput = (_id, input, _seq, ts) => {
   remoteInput.drift = !!input.drift;
 };
 
+// 客机按了道具键：房主验证并替它执行，客机自己不能改速度
+net.onUseItem = (id) => {
+  if (!onlineMode || !onlineHost || !itemsEnabled) return;
+  if (player2.autopilot) return;
+  const guest = net.players.find((p) => p.slot === 1);
+  if (guest && id && id !== guest.id) return;
+  useItemFor(player2);
+};
+
 net.onPong = (ts) => {
   if (!(ts > 0)) return;
   const rtt = performance.now() - ts;
@@ -1307,8 +1373,10 @@ document.getElementById('olCopy')?.addEventListener('click', async () => {
 
 buildTrackCards();
 updateModeButtons();
+updateItemToggle();
 
 document.getElementById('trackStart')?.addEventListener('click', startRace);
+itemToggleEl?.addEventListener('click', toggleItems);
 // 手机没有 R 键，完赛遮罩里放一个「再来一局」
 document.getElementById('finishRestart')?.addEventListener('click', restartRace);
 document.getElementById('finishSelect')?.addEventListener('click', openTrackMenu);
@@ -1353,6 +1421,7 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyR') restartRace();
+  if (e.code === 'KeyE' || e.code === 'KeyQ') useItemNow();
   if (e.code === 'KeyM') audio.toggleMute();
   if (e.code === 'Escape') openTrackMenu();
 });
@@ -1599,6 +1668,7 @@ function buildSnapshot(): NetSnapshot {
     countdown: round2(countdown),
     laps: totalLaps,
     echoTs: peerEchoTs > 0 ? peerEchoTs : undefined,
+    boxes: items.boxMask(),
     karts: racers.map((r) => {
       const k = r.kart;
       return {
@@ -1622,6 +1692,10 @@ function buildSnapshot(): NetSnapshot {
         finishRank: r.finishRank,
         lapTime: round2(r.lapTime),
         bestTime: round2(r.bestTime),
+        item: r.item,
+        shield: round2(r.shield),
+        slow: round2(r.slow),
+        stun: round2(r.stun),
       };
     }),
   };
@@ -1648,6 +1722,7 @@ function applySnapshot(snapshot: NetSnapshot): void {
   raceTime = snapshot.time;
   totalLaps = snapshot.laps;
   if (wasCountdown && snapshot.state === 'racing') goTimer = 0.85;
+  if (typeof snapshot.boxes === 'number') items.applyBoxMask(snapshot.boxes);
 
   for (let i = 0; i < snapshot.karts.length && i < racers.length; i++) {
     const s = snapshot.karts[i]!;
@@ -1666,6 +1741,21 @@ function applySnapshot(snapshot: NetSnapshot): void {
     r.lapTime = s.lapTime;
     r.bestTime = s.bestTime;
     r.autopilot = s.finished;
+    // 道具状态以房主为准；客机只做显示和本地反馈
+    const prevStun = r.stun;
+    const prevItem = r.item;
+    r.item = (Number(s.item ?? 0) as typeof r.item) || 0;
+    r.shield = Number(s.shield ?? 0);
+    r.slow = Number(s.slow ?? 0);
+    r.stun = Number(s.stun ?? 0);
+    if (r === localRacer) {
+      if (prevItem === 0 && r.item !== 0) audio.itemPick();
+      else if (prevItem !== 0 && r.item === 0 && prevStun <= 0.02) audio.itemUse();
+      if (prevStun <= 0.02 && r.stun > 0.02) {
+        audio.itemHit();
+        flashHitScreen(r.slow > 0 ? 4 : 5);
+      }
+    }
   }
 
   if (snapshot.state === 'finished') {
@@ -1969,6 +2059,178 @@ function hudStateFor(r: Racer): {
 const TICK = 1 / 120;
 let last = performance.now();
 
+// ---------------- 道具赛 ----------------
+const itemSlotEl = document.getElementById('itemSlot');
+const itemIconEl = itemSlotEl?.querySelector<HTMLElement>('[data-item-icon]') ?? null;
+const itemNameEl = itemSlotEl?.querySelector<HTMLElement>('[data-item-name]') ?? null;
+const touchItemBtn = document.getElementById('touchItem');
+const ITEM_ROULETTE_ICONS = ['🚀', '🛡️', '🛢️', '💨', '🧲', '⚡'];
+let hitFlashTimer = 0;
+
+// 手机道具键：按下就使用一次，不参与按住类输入
+touchItemBtn?.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  useItemNow();
+});
+
+/** 每帧推进道具状态；guest 只显示，不做判定。 */
+function updateItems(dt: number, guest: boolean): void {
+  for (const r of racers) {
+    if (r.itemRoulette > 0) r.itemRoulette = Math.max(0, r.itemRoulette - dt);
+    if (r.slow > 0) r.slow = Math.max(0, r.slow - dt);
+    if (r.slow <= 0) r.slowScale = 1;
+    if (r.stun > 0) r.stun = Math.max(0, r.stun - dt);
+    if (r.shield > 0) r.shield = Math.max(0, r.shield - dt);
+
+    // 把道具状态灌进物理：减速、打滑都由 Kart.step 处理
+    r.kart.slowTimer = Math.max(r.kart.slowTimer, r.slow);
+    if (r.slow > 0) r.kart.slowScale = Math.min(r.kart.slowScale, r.slowScale);
+    r.kart.stunTimer = Math.max(r.kart.stunTimer, r.stun);
+  }
+
+  items.setVisible(itemsEnabled);
+  if (!itemsEnabled) {
+    updateItemHud();
+    return;
+  }
+
+  const events = items.update(dt, racers, !guest && raceState === 'racing');
+  if (!guest) {
+    handleItemEvents(events);
+    runAiItems(dt);
+  }
+  updateItemHud();
+}
+
+/** 本地玩家按下道具键：房主直接执行，客机发请求等房主判定。 */
+function useItemNow(): void {
+  if (!itemsEnabled || raceState !== 'racing' || isOnlineGuest()) {
+    if (itemsEnabled && raceState === 'racing' && isOnlineGuest()) net.useItem();
+    return;
+  }
+  useItemFor(localRacer);
+}
+
+function useItemFor(r: Racer): void {
+  if (r.finished || r.item === 0 || r.itemRoulette > 0) return;
+  const item = r.item;
+  r.item = 0;
+  r.itemRoulette = 0;
+  handleItemEvents(items.use(item, r, racers));
+  if (r === localRacer) updateItemHud();
+}
+
+function handleItemEvents(events: ItemEvent[]): void {
+  for (const ev of events) {
+    if (ev.type === 'pickup') {
+      if (ev.source === localRacer) audio.itemPick();
+      continue;
+    }
+    if (ev.type === 'use') {
+      if (ev.source === localRacer) audio.itemUse();
+      continue;
+    }
+    if (ev.type === 'hit') {
+      if (ev.target === localRacer) {
+        audio.itemHit();
+        flashHitScreen(ev.item);
+      }
+      continue;
+    }
+    if (ev.type === 'block' && ev.target === localRacer) audio.itemBlock();
+  }
+}
+
+/** 被命中时的屏幕反馈：沙尘 / 电击 / 油污三种滤镜 */
+function flashHitScreen(item: ItemId): void {
+  const kind = item === 4 ? 'dust' : item === 5 || item === 6 ? 'shock' : 'oil';
+  document.body.dataset.hit = kind;
+  hitFlashTimer = item === 4 ? 1.4 : 1.0;
+}
+
+function tickHitFlash(dt: number): void {
+  if (hitFlashTimer <= 0) return;
+  hitFlashTimer -= dt;
+  if (hitFlashTimer <= 0) delete document.body.dataset.hit;
+}
+
+/** AI 用道具：落后就加速，前面有人就攻击。 */
+function runAiItems(dt: number): void {
+  if (raceState !== 'racing') return;
+  for (const r of racers) {
+    if (!r.driver || r.item === 0 || r.itemRoulette > 0) continue;
+    r.itemAiTimer -= dt;
+    if (r.itemAiTimer > 0) continue;
+    r.itemAiTimer = 0.4;
+
+    const myScore = r.lap + r.progress;
+    const length = track.main.length;
+    let aheadGap = Infinity;
+    let behindGap = Infinity;
+    for (const o of racers) {
+      if (o === r) continue;
+      const gap = (o.lap + o.progress - myScore) * length;
+      if (gap > 0 && gap < aheadGap) aheadGap = gap;
+      if (gap < 0 && -gap < behindGap) behindGap = -gap;
+    }
+
+    let want = false;
+    switch (r.item) {
+      case 1:
+        want = r.kart.speedKmh < 120;
+        break;
+      case 2:
+        want = behindGap < 22 || r.slow > 0;
+        break;
+      case 3:
+        want = behindGap < 18;
+        break;
+      case 4:
+      case 5:
+        want = aheadGap < 35;
+        break;
+      case 6:
+        want = true;
+        break;
+      default:
+        break;
+    }
+    if (want) useItemFor(r);
+  }
+}
+
+/** 道具槽 HUD：空槽 / 抽奖滚动 / 图标 + 名字，手机端同步显示按钮 */
+function updateItemHud(): void {
+  const show = itemsEnabled && raceState !== 'menu';
+  if (itemSlotEl) itemSlotEl.hidden = !show;
+  if (touchItemBtn) touchItemBtn.hidden = !show || !input.isTouch;
+
+  if (!itemSlotEl || !show) return;
+  const r = localRacer;
+  const item = r.item;
+  const rolling = item !== 0 && r.itemRoulette > 0;
+  itemSlotEl.dataset.state = item === 0 ? 'empty' : rolling ? 'rolling' : 'ready';
+
+  if (itemIconEl) {
+    if (item === 0) itemIconEl.textContent = '—';
+    else if (rolling) {
+      const idx = Math.floor(r.itemRoulette * 14) % ITEM_ROULETTE_ICONS.length;
+      itemIconEl.textContent = ITEM_ROULETTE_ICONS[idx] ?? '?';
+    } else {
+      itemIconEl.textContent = ITEM_INFO[item].icon;
+    }
+  }
+  if (itemNameEl) {
+    itemNameEl.textContent = item === 0 ? '撞箱子拿道具' : rolling ? '抽奖中…' : ITEM_INFO[item].name;
+  }
+  const color = item === 0 ? '#7d8aa3' : ITEM_INFO[item].color;
+  itemSlotEl.style.setProperty('--item-color', color);
+  if (touchItemBtn) {
+    touchItemBtn.textContent = item === 0 || rolling ? '道具' : ITEM_INFO[item].icon;
+    touchItemBtn.classList.toggle('ready', item !== 0 && !rolling);
+  }
+}
+
 function frame(now: number): void {
   requestAnimationFrame(frame);
 
@@ -2080,6 +2342,8 @@ function update(dt: number): void {
   if (steps >= 10) acc = 0;
 
   updateBoostPads(dt);
+  updateItems(dt, guest);
+  tickHitFlash(dt);
 
   // ---------------- 撞击音效 ----------------
   // 护栏碰撞和车车碰撞都会写 wallHit，取本机被操控车辆的峰值：
@@ -2518,6 +2782,19 @@ requestAnimationFrame(frame);
   getTwoPlayer: () => twoPlayer,
   getTotalLaps: () => totalLaps,
   getRaceState: () => raceState,
+  items,
+  getItemsEnabled: () => itemsEnabled,
+  setItems: (on: boolean): void => {
+    itemsEnabled = on;
+    updateItemToggle();
+  },
+  useItemNow,
+  giveItem: (id: number): void => {
+    const v = Math.max(0, Math.min(6, Math.floor(id)));
+    localRacer.item = (v === 0 ? 0 : v) as ItemId | 0;
+    localRacer.itemRoulette = 0;
+    updateItemHud();
+  },
   /**
    * 自动化测试用：手动推进 n 帧（每帧 dt 秒），不依赖 requestAnimationFrame。
    * 浏览器窗口失焦时 rAF 会被节流到 1~2 fps，脚本测试走这里才稳定。

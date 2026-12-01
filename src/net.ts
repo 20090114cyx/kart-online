@@ -36,6 +36,8 @@ export interface NetStart {
   trackId: string;
   players: NetPlayer[];
   hostId: string;
+  /** 房主选择的玩法：true = 道具赛 */
+  items?: boolean;
 }
 
 /** 房主每 30 Hz 广播的一台车状态。 */
@@ -63,6 +65,14 @@ export interface NetKartSnapshot {
   finishRank: number;
   lapTime: number;
   bestTime: number;
+  /** 道具槽：0 = 空，1..6 = 道具 ID */
+  item: number;
+  /** 护盾剩余秒数 */
+  shield: number;
+  /** 被道具减速的剩余秒数 */
+  slow: number;
+  /** 打滑 / 眩晕剩余秒数 */
+  stun: number;
 }
 
 /** 房主权威快照。karts 的顺序与客户端 racers 数组一致。 */
@@ -75,6 +85,8 @@ export interface NetSnapshot {
   karts: NetKartSnapshot[];
   /** 房主回显的客机输入时间戳（客机用它算 输入→房主→本机 的往返） */
   echoTs?: number;
+  /** 道具箱存活掩码：bit i = 第 i 个箱子还在 */
+  boxes?: number;
 }
 
 type RoomHandler = (room: NetRoomInfo) => void;
@@ -82,6 +94,7 @@ type StartHandler = (msg: NetStart) => void;
 type InputHandler = (id: string, input: NetInput, seq: number, ts: number) => void;
 type StateHandler = (snapshot: NetSnapshot) => void;
 type PongHandler = (ts: number) => void;
+type UseItemHandler = (id: string) => void;
 type VoidHandler = () => void;
 type MessageHandler = (message: string) => void;
 type CloseHandler = (wasInRoom: boolean) => void;
@@ -110,6 +123,7 @@ export class NetClient {
   onInput: InputHandler | null = null;
   onState: StateHandler | null = null;
   onPong: PongHandler | null = null;
+  onUseItem: UseItemHandler | null = null;
   onRestart: VoidHandler | null = null;
   onRequestRestart: VoidHandler | null = null;
   onRoomClosed: MessageHandler | null = null;
@@ -238,14 +252,20 @@ export class NetClient {
     this.resetRoom();
   }
 
-  start(trackId: string): void {
-    this.send({ t: 'start', trackId });
+  start(trackId: string, items = false): void {
+    this.send({ t: 'start', trackId, items });
   }
 
   sendInput(input: NetInput, seq: number, ts = 0): void {
     // 直连建立后输入直接打给房主，不再绕服务器
     if (this.p2p?.open && this.p2p.sendCtrl({ t: 'input', id: this.selfId, input, seq, ts })) return;
     this.send({ t: 'input', input, seq, ts });
+  }
+
+  /** 客机请求使用道具；房主验证后执行，客机自己不能加状态。 */
+  useItem(): void {
+    if (this.p2p?.open && this.p2p.sendCtrl({ t: 'useItem', id: this.selfId })) return;
+    this.send({ t: 'useItem' });
   }
 
   /** 测 本机 ↔ 服务器 往返：服务器原样回显 ts。 */
@@ -337,6 +357,9 @@ export class NetClient {
       }
       case 'pong':
         this.onPong?.(Number(msg.ts ?? 0));
+        break;
+      case 'useItem':
+        this.onUseItem?.(String(msg.id ?? ''));
         break;
       case 'state': {
         const state = msg.state as NetSnapshot | undefined;

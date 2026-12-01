@@ -35,6 +35,12 @@ export class Kart {
   speedKmh = 0;
   wallHit = 0;
 
+  /** 道具：减速剩余时间与速度倍率 */
+  slowTimer = 0;
+  slowScale = 1;
+  /** 道具：打滑 / 眩晕剩余时间（无法操控） */
+  stunTimer = 0;
+
   // ---------- 垂直方向 ----------
   velY = 0;
   grounded = true;
@@ -68,6 +74,9 @@ export class Kart {
     this.slipAngle = 0;
     this.speedKmh = 0;
     this.wallHit = 0;
+    this.slowTimer = 0;
+    this.slowScale = 1;
+    this.stunTimer = 0;
     this.velY = 0;
     this.grounded = true;
     this.airTime = 0;
@@ -100,8 +109,19 @@ export class Kart {
     }
   }
 
-  step(dt: number, input: KartInput): void {
+  step(dt: number, rawInput: KartInput): void {
     const speed = this.vel.length();
+
+    this.slowTimer = Math.max(0, this.slowTimer - dt);
+    if (this.slowTimer <= 0) this.slowScale = 1;
+    this.stunTimer = Math.max(0, this.stunTimer - dt);
+
+    // 被油渍打滑 / 被道具眩晕：这段时间完全没有操控
+    let input = rawInput;
+    if (this.stunTimer > 0) {
+      input = { throttle: 0, brake: 0, steer: 0, drift: false };
+      this.drifting = false;
+    }
 
     this.boostTimer = Math.max(0, this.boostTimer - dt);
     this.chainTimer = Math.max(0, this.chainTimer - dt);
@@ -153,6 +173,8 @@ export class Kart {
     else if (this.yawRate < -yawLimit) this.yawRate = -yawLimit;
 
     this.heading += this.yawRate * dt;
+    // 打滑时车头左右乱摆，看就知道被道具打中了
+    if (this.stunTimer > 0) this.heading += Math.sin(this.stunTimer * 30) * 1.2 * dt;
 
     // ---------------- 车体坐标分解（朝向已更新） ----------------
     const f = this.forward();
@@ -187,7 +209,9 @@ export class Kart {
     }
 
     // ---------------- 动力 ----------------
-    const maxSpd = this.boostTimer > 0 ? P.boostMaxSpeed : P.maxSpeed;
+    const maxSpd =
+      (this.boostTimer > 0 ? P.boostMaxSpeed : P.maxSpeed) *
+      (this.slowTimer > 0 ? this.slowScale : 1);
 
     if (input.throttle > 0) {
       const ratio = Math.min(1, Math.max(0, vF / maxSpd));

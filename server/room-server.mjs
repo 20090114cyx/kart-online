@@ -189,7 +189,7 @@ function removeFromRoom(ws) {
   return true;
 }
 
-function handleStart(ws, trackId) {
+function handleStart(ws, trackId, items) {
   const room = getRoom(ws);
   const session = sessions.get(ws);
   if (!room || !session) return;
@@ -209,11 +209,12 @@ function handleStart(ws, trackId) {
     trackId: track,
     players: playerSummaries(room),
     hostId: room.hostId,
+    items: items === true,
   };
   for (const player of room.players.values()) {
     send(player.ws, message);
   }
-  log(`开始比赛 ${room.code}，赛道 ${track}`);
+  log(`开始比赛 ${room.code}，赛道 ${track}${items === true ? '（道具赛）' : ''}`);
 }
 
 function handleInput(ws, message) {
@@ -234,6 +235,17 @@ function handleInput(ws, message) {
     // 客机用它算「输入 → 房主 → 本机」往返，房主原样回显到快照里
     ts: Number(message.ts) || 0,
   });
+}
+
+function handleUseItem(ws) {
+  const room = getRoom(ws);
+  const session = sessions.get(ws);
+  if (!room || !session) return;
+  if (session.id === room.hostId) return;
+
+  const host = room.players.get(room.hostId);
+  if (!host) return;
+  send(host.ws, { t: 'useItem', id: session.id });
 }
 
 function handleState(ws, state) {
@@ -324,10 +336,13 @@ function handleMessage(ws, raw) {
       removeFromRoom(ws);
       break;
     case 'start':
-      handleStart(ws, message.trackId);
+      handleStart(ws, message.trackId, message.items);
       break;
     case 'input':
       handleInput(ws, message);
+      break;
+    case 'useItem':
+      handleUseItem(ws);
       break;
     case 'state':
       if (!('state' in message)) {

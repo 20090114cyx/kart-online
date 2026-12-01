@@ -13,6 +13,11 @@
     <section class="player-hud" id="hudP1" aria-label="玩家 1 HUD">
       <div class="ph-tag">P1</div>
 
+      <div class="hud-item" id="itemSlot" hidden>
+        <div class="item-icon" data-item-icon>—</div>
+        <div class="item-name" data-item-name>撞箱子拿道具</div>
+      </div>
+
       <div class="hud-top-left">
         <div class="track-name" data-hud="trackName">翡翠森林</div>
         <div class="stat"><span class="k">本圈</span><span class="v" data-hud="lapTime">0.00</span></div>
@@ -127,6 +132,7 @@
         <button type="button" class="dbtn right" data-touch="right" aria-label="右转">▶</button>
       </div>
       <button type="button" class="tbtn drift" id="touchDrift">漂移</button>
+      <button type="button" class="tbtn item" id="touchItem" hidden>道具</button>
     </div>
   </div>
 
@@ -147,6 +153,7 @@
           <button type="button" class="mode-btn" data-mode="2">双人同屏</button>
           <button type="button" class="mode-btn" data-mode="3">联机</button>
         </div>
+        <button type="button" class="ts-items" id="tsItems" aria-pressed="false">道具赛：关</button>
         <button type="button" class="ts-start" id="trackStart">开始比赛</button>
       </footer>
     </div>

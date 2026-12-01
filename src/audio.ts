@@ -302,6 +302,36 @@ export class GameAudio {
     this.note(590, 0, 0.04, { type: 'sine', gain: 0.018 });
   }
 
+  // ---------------- 道具音效 ----------------
+
+  /** 撞到道具箱：清脆的两声上行提示。 */
+  itemPick(): void {
+    if (!this.canPlay(0.12)) return;
+    this.note(1046.5, 0, 0.09, { type: 'triangle', gain: 0.06 });
+    this.note(1568, 0.07, 0.14, { type: 'triangle', gain: 0.055, slideTo: 1760 });
+  }
+
+  /** 放出道具：短促的气流 + 一点金属感。 */
+  itemUse(): void {
+    if (!this.canPlay(0.12)) return;
+    this.noiseBurst(0, 0.2, 600, { gain: 0.09, sweepTo: 2600, q: 1 });
+    this.note(300, 0, 0.12, { type: 'square', gain: 0.035, slideTo: 720 });
+  }
+
+  /** 被道具打中：闷响 + 一串下滑噪声，和撞墙区分开。 */
+  itemHit(): void {
+    if (!this.canPlay(0.2)) return;
+    this.note(200, 0, 0.28, { type: 'sawtooth', gain: 0.07, slideTo: 60 });
+    this.noiseBurst(0, 0.3, 1600, { gain: 0.09, sweepTo: 240, q: 0.8 });
+  }
+
+  /** 护盾挡下：清脆的金属「叮」。 */
+  itemBlock(): void {
+    if (!this.canPlay(0.12)) return;
+    this.note(1760, 0, 0.18, { type: 'sine', gain: 0.06, slideTo: 2200 });
+    this.note(2637, 0.02, 0.12, { type: 'sine', gain: 0.03 });
+  }
+
   private boostSound(): void {
     const ctx = this.ctx;
     const master = this.master;

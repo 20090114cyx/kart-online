@@ -165,6 +165,109 @@ body.duo .hud-divider {
   bottom: 22px;
 }
 
+/* 道具槽：集气条上方，桌面 / 手机各自定位 */
+.hud-item {
+  position: absolute;
+  left: 20px;
+  bottom: 84px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  padding: 5px 12px 5px 5px;
+  border: 1px solid color-mix(in srgb, var(--item-color, #7d8aa3) 60%, transparent);
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.42);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.hud-item[hidden] {
+  display: none;
+}
+
+.item-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  font-size: 19px;
+  line-height: 1;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 10px color-mix(in srgb, var(--item-color, #7d8aa3) 35%, transparent);
+}
+
+.item-name {
+  min-width: 62px;
+  font-size: 12px;
+  letter-spacing: 1px;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.hud-item[data-state='empty'] .item-icon {
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.hud-item[data-state='ready'] {
+  box-shadow: 0 0 18px color-mix(in srgb, var(--item-color, #7d8aa3) 45%, transparent);
+}
+
+.hud-item[data-state='rolling'] .item-icon {
+  animation: item-roll 90ms linear infinite alternate;
+}
+
+@keyframes item-roll {
+  from {
+    transform: translateY(-1px) rotate(-6deg);
+  }
+  to {
+    transform: translateY(1px) rotate(6deg);
+  }
+}
+
+/* 被道具命中：只在屏幕边缘加一层滤镜，中间视野保持干净 */
+body[data-hit]::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+body[data-hit='dust']::after {
+  background: radial-gradient(ellipse at center, transparent 38%, rgba(216, 186, 122, 0.6) 100%);
+  animation: hit-fade 0.35s ease-out;
+}
+
+body[data-hit='shock']::after {
+  background: radial-gradient(ellipse at center, transparent 45%, rgba(120, 190, 255, 0.55) 100%);
+  animation: hit-blitz 0.12s linear infinite alternate;
+}
+
+body[data-hit='oil']::after {
+  background: radial-gradient(ellipse at center, transparent 40%, rgba(120, 90, 220, 0.5) 100%);
+  animation: hit-fade 0.3s ease-out;
+}
+
+@keyframes hit-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.65;
+  }
+}
+
+@keyframes hit-blitz {
+  from {
+    opacity: 0.45;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .charge-title {
   margin-bottom: 6px;
   font-size: 11px;
@@ -783,6 +886,28 @@ body.touch {
   box-shadow: 0 0 18px rgba(55, 211, 255, 0.45);
 }
 
+/* 道具键：右下角，叠在时速上方，避开集气条与漂移键 */
+.tbtn.item {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 52px);
+  width: 52px;
+  height: 52px;
+  font-size: 12px;
+  letter-spacing: 1px;
+  border-color: rgba(255, 209, 102, 0.75);
+  color: rgba(255, 209, 102, 0.95);
+  background: rgba(255, 209, 102, 0.12);
+}
+
+.tbtn.item.ready {
+  color: #1b1200;
+  background: linear-gradient(180deg, #ffe08a, #ffb020);
+  border-color: rgba(255, 209, 102, 0.95);
+  box-shadow: 0 0 20px rgba(255, 176, 32, 0.5);
+  font-size: 24px;
+}
+
 /* ---------- 竖屏提示 ---------- */
 
 #rotateGate {
@@ -949,6 +1074,26 @@ body.touch .hud-bottom-left {
   right: calc(88px + env(safe-area-inset-right, 0px));
   bottom: calc(29px + env(safe-area-inset-bottom, 0px) + var(--drift-size));
   text-align: right;
+}
+
+/* 手机道具槽：跟集气条同一列，放在它上方，不压小地图 */
+body.touch .hud-item {
+  left: auto;
+  right: calc(88px + env(safe-area-inset-right, 0px));
+  bottom: calc(29px + env(safe-area-inset-bottom, 0px) + var(--drift-size) + 56px);
+  padding: 3px 9px 3px 3px;
+  gap: 6px;
+}
+
+body.touch .item-icon {
+  width: 28px;
+  height: 28px;
+  font-size: 16px;
+}
+
+body.touch .item-name {
+  min-width: 54px;
+  font-size: 10px;
 }
 
 body.touch .charge-track {
@@ -1319,6 +1464,33 @@ body.menu .track-select {
 }
 
 .mode-btn:active {
+  transform: translateY(1px);
+}
+
+/* 选图页：道具赛开关 */
+.ts-items {
+  padding: 10px 18px;
+  border: 1px solid rgba(255, 209, 102, 0.5);
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+  color: rgba(255, 209, 102, 0.85);
+  background: rgba(255, 209, 102, 0.08);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.ts-items.on {
+  border-color: rgba(255, 209, 102, 0.95);
+  color: #1d1300;
+  background: linear-gradient(180deg, #ffe08a, #ffb020);
+  box-shadow: 0 0 20px rgba(255, 176, 32, 0.35);
+}
+
+.ts-items:active {
   transform: translateY(1px);
 }
 

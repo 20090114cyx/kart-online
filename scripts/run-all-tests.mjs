@@ -20,6 +20,7 @@ const STEPS = [
   { name: 'server/test-duplicate-start.mjs（重复开始守卫）', command: 'node', args: ['server/test-duplicate-start.mjs'] },
   { name: 'server/test-ping-pong.mjs（延迟测量协议）', command: 'node', args: ['server/test-ping-pong.mjs'] },
   { name: 'server/test-signal.mjs（WebRTC 信令转发）', command: 'node', args: ['server/test-signal.mjs'] },
+  { name: 'server/test-item.mjs（道具赛协议）', command: 'node', args: ['server/test-item.mjs'] },
   { name: 'scripts/track-preview.mjs（赛道布局验证）', command: 'node', args: ['scripts/track-preview.mjs'] },
 ];
 
